@@ -1,0 +1,37 @@
+"Games"
+{
+    "left4dead2"
+    {
+        "MemPatches"
+        {
+            "CheckForDeadPlayers_LiveSurvivorCounterCheckFlag"
+            {
+                "signature" "CDirector::CheckForDeadPlayers"
+
+                "linux"
+                {
+                    "offset" "7Ch"
+                    "verify" "\x01"
+                    "patch"  "\x00"
+                }
+
+                "windows"
+                {
+                    "offset" "6Fh"
+                    "verify" "\x01"
+                    "patch"  "\x00"
+                }
+            }
+        }
+
+        "Signatures"
+        {
+            "CDirector::CheckForDeadPlayers"
+            {
+                "library" "server"
+                "linux" "@_ZN9CDirector19CheckForDeadPlayersEv"
+                "windows" "\x55\x8B\xEC\x83\xEC\x2A\x57\x8B\xF9\x8B\x87\x2A\x2A\x2A\x2A\x80\xB8\x2A\x2A\x2A\x2A\x00\x74"
+            }
+        }
+    }
+}
