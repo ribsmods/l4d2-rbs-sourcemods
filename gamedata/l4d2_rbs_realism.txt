@@ -1,0 +1,60 @@
+//36
+"Games"
+{
+    "left4dead2"
+    {
+        "Functions"
+        {
+            "CTerrorPlayer::PlayerSolidMask"
+            {
+                "signature"     "CTerrorPlayer::PlayerSolidMask"
+                "callconv"      "thiscall"
+                "return"        "int"
+                "this"          "entity"
+                "arguments"
+                {
+                    "brushonly"
+                    {
+                        "type"   "bool"
+                    }
+                }
+            }
+
+            "CTerrorGameMovement::PlayerSolidMask"
+            {
+                "signature"     "CTerrorGameMovement::PlayerSolidMask"
+                "callconv"      "thiscall"
+                "return"        "int"
+                "this"          "address"
+                "arguments"
+                {
+                    "brushonly"
+                    {
+                        "type"   "bool"
+                    }
+                    "player"
+                    {
+                        "type"   "cbaseentity"
+                    }
+                }
+            }
+        }
+
+        "Signatures"
+        {
+            "CTerrorPlayer::PlayerSolidMask"
+            {
+                "library"       "server"
+                "linux"         "@_ZNK13CTerrorPlayer15PlayerSolidMaskEb"
+                "windows"       "\x55\x8B\xEC\x53\x56\x8B\xF1\xE8\x2A\x2A\x2A\x2A"
+            }
+
+            "CTerrorGameMovement::PlayerSolidMask"
+            {
+                "library"       "server"
+                "linux"         "@_ZNK19CTerrorGameMovement15PlayerSolidMaskEbP11CBasePlayer"
+                "windows"       "\x55\x8B\xEC\x53\x56\x8B\x75\x0C\x57\x33\xFF"
+            }
+        }
+    }
+}

@@ -1,7 +1,15 @@
 /**
  * l4d2_rbs_respawn
- * Version 1.0.20
+ * Version 1.0.21
  * Author: ribs
+ *
+ * 1.0.21
+ * - Added a global 60-second respawn watchdog (2x the normal 30-second delay).
+ * - Each watchdog pass flags every currently dead Survivor. On the following
+ *   watchdog pass, any previously flagged Survivor who is still dead gets a
+ *   forced respawn attempt, while newly dead Survivors are flagged.
+ * - Watchdog flags transfer through bot/player replacement handoffs and are
+ *   cleared when the Survivor is alive, rescued, respawned, or the round ends.
  *
  * 1.0.20
  * - Restored primary weapons now receive full reserve ammo by writing the
@@ -109,7 +117,7 @@
 #include <sdkhooks>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION "1.0.20"
+#define PLUGIN_VERSION "1.0.21"
 
 #define TEAM_SURVIVOR 2
 #define SOUND_COUNTDOWN "buttons/blip1.wav"
@@ -117,6 +125,7 @@
 #define SECONDARY_WEAPON_SLOT 1
 
 #define RESPAWN_DELAY 30
+#define GLOBAL_RESPAWN_WATCHDOG_INTERVAL 35.0
 #define RESPAWN_HEALTH 50
 #define SURVIVOR_TRACK_INTERVAL 5.0
 #define COUNTDOWN_INTERVAL 1.0
@@ -149,6 +158,7 @@ public Plugin myinfo =
 bool g_bModeAllowed;
 
 bool g_bRespawnPending[MAXPLAYERS + 1];
+bool g_bGlobalDeadFlag[MAXPLAYERS + 1];
 float g_fRespawnAt[MAXPLAYERS + 1];
 int g_iLastDisplayedSecond[MAXPLAYERS + 1];
 int g_iRespawnTimerToken[MAXPLAYERS + 1];
@@ -180,6 +190,7 @@ bool g_bHasLastSafePosition[MAXPLAYERS + 1];
 // the handoff. Preserve that client's visible countdown and loadout state until
 // the replacement bot becomes available.
 bool g_bDisconnectedStatePending[MAXPLAYERS + 1];
+bool g_bDisconnectedGlobalDeadFlag[MAXPLAYERS + 1];
 int g_iDisconnectedUserId[MAXPLAYERS + 1];
 float g_fDisconnectedExpireAt[MAXPLAYERS + 1];
 float g_fDisconnectedRespawnAt[MAXPLAYERS + 1];
@@ -246,6 +257,7 @@ public void OnPluginStart()
 
     CreateTimer(SURVIVOR_TRACK_INTERVAL, Timer_TrackSurvivors, _, TIMER_REPEAT);
     CreateTimer(COUNTDOWN_INTERVAL, Timer_Countdowns, _, TIMER_REPEAT);
+    CreateTimer(GLOBAL_RESPAWN_WATCHDOG_INTERVAL, Timer_GlobalRespawnWatchdog, _, TIMER_REPEAT);
 
     PrecacheSound(SOUND_COUNTDOWN, true);
     RefreshModeState();
@@ -549,6 +561,7 @@ public void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast
     {
         CancelIndependentRespawn(client);
         ResetRespawnState(client);
+        g_bGlobalDeadFlag[client] = false;
         QueueDeathWeaponRestore(client);
 
         // player_spawn can fire before another plugin finishes placing the
@@ -573,6 +586,7 @@ public void Event_SurvivorRescued(Event event, const char[] name, bool dontBroad
 
     CancelIndependentRespawn(client);
     ResetRespawnState(client);
+    g_bGlobalDeadFlag[client] = false;
     QueueDeathWeaponRestore(client);
 }
 
@@ -822,6 +836,7 @@ public Action Timer_IndependentRespawn(Handle timer, DataPack pack)
     {
         ClearIndependentRespawnToken(character, token);
         ResetRespawnState(client);
+        g_bGlobalDeadFlag[client] = false;
         return Plugin_Stop;
     }
 
@@ -1051,6 +1066,71 @@ void ClearAllIndependentRespawns()
     }
 }
 
+public Action Timer_GlobalRespawnWatchdog(Handle timer)
+{
+    if (!g_bModeAllowed)
+    {
+        return Plugin_Continue;
+    }
+
+    // Preserve the plugin's existing wipe behavior. The watchdog is only a
+    // safety net for missed individual respawns; it must not undo a full wipe.
+    if (!HasAnyLivingSurvivor())
+    {
+        ClearAllGlobalDeadFlags();
+        return Plugin_Continue;
+    }
+
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!IsSurvivorClient(client))
+        {
+            // Do not clear the flag here. A dead human can briefly be moved to
+            // Spectator before player_bot_replace transfers state to the bot.
+            continue;
+        }
+
+        if (IsPlayerAlive(client))
+        {
+            g_bGlobalDeadFlag[client] = false;
+            continue;
+        }
+
+        if (!g_bGlobalDeadFlag[client])
+        {
+            // First watchdog observation of this death. Mark it and require the
+            // Survivor to still be dead on the next 60-second watchdog pass.
+            g_bGlobalDeadFlag[client] = true;
+            continue;
+        }
+
+        int target = FindRespawnTarget(client);
+        if (target == 0)
+        {
+            // Keep the flag set so the next watchdog pass retries.
+            continue;
+        }
+
+        // The normal timer state may have been lost during an unusual
+        // player/bot handoff. Re-arm only the minimum state RespawnSurvivor()
+        // requires, without restarting the normal visible countdown.
+        g_bRespawnPending[client] = true;
+        g_fRespawnAt[client] = GetGameTime();
+        g_iLastDisplayedSecond[client] = -1;
+
+        RespawnSurvivor(client, target);
+
+        if (IsAliveSurvivor(client))
+        {
+            g_bGlobalDeadFlag[client] = false;
+        }
+        // If L4D_RespawnPlayer fails, keep the flag set. The next global pass
+        // will make another forced attempt.
+    }
+
+    return Plugin_Continue;
+}
+
 public Action Timer_Countdowns(Handle timer)
 {
     if (!g_bModeAllowed)
@@ -1085,6 +1165,7 @@ public Action Timer_Countdowns(Handle timer)
         {
             CancelIndependentRespawn(client);
             ResetRespawnState(client);
+            g_bGlobalDeadFlag[client] = false;
             QueueDeathWeaponRestore(client);
             continue;
         }
@@ -1194,6 +1275,7 @@ void RespawnSurvivor(int client, int target)
     g_fRespawnAt[client] = 0.0;
     g_iLastDisplayedSecond[client] = -1;
     g_iRespawnTimerToken[client] = 0;
+    g_bGlobalDeadFlag[client] = false;
 
     QueueDeathWeaponRestore(client);
 }
@@ -2021,6 +2103,7 @@ void PreserveDisconnectedRespawn(int client)
     }
 
     g_bDisconnectedStatePending[slot] = true;
+    g_bDisconnectedGlobalDeadFlag[slot] = g_bGlobalDeadFlag[client];
     g_iDisconnectedUserId[slot] = userid;
     g_fDisconnectedExpireAt[slot] = g_fRespawnAt[client]
         + DISCONNECT_TRANSFER_TIMEOUT;
@@ -2138,6 +2221,7 @@ bool ApplyDisconnectedState(int slot, int bot)
     }
 
     g_bRespawnPending[bot] = true;
+    g_bGlobalDeadFlag[bot] = g_bDisconnectedGlobalDeadFlag[slot];
     g_fRespawnAt[bot] = g_fDisconnectedRespawnAt[slot];
     g_iLastDisplayedSecond[bot] = g_iDisconnectedLastDisplayedSecond[slot];
     g_iRespawnTimerToken[bot] = g_iDisconnectedRespawnTimerToken[slot];
@@ -2297,6 +2381,7 @@ void ClearDisconnectedState(int slot)
     }
 
     g_bDisconnectedStatePending[slot] = false;
+    g_bDisconnectedGlobalDeadFlag[slot] = false;
     g_iDisconnectedUserId[slot] = 0;
     g_fDisconnectedExpireAt[slot] = 0.0;
     g_fDisconnectedRespawnAt[slot] = 0.0;
@@ -2341,6 +2426,7 @@ void TransferClientState(int fromClient, int toClient)
     }
 
     g_bRespawnPending[toClient] = g_bRespawnPending[fromClient];
+    g_bGlobalDeadFlag[toClient] = g_bGlobalDeadFlag[fromClient];
     g_fRespawnAt[toClient] = g_fRespawnAt[fromClient];
     g_iLastDisplayedSecond[toClient] = g_iLastDisplayedSecond[fromClient];
     g_iRespawnTimerToken[toClient] = g_iRespawnTimerToken[fromClient];
@@ -2401,7 +2487,16 @@ void TransferClientState(int fromClient, int toClient)
 
     if (IsAliveSurvivor(toClient))
     {
+        g_bGlobalDeadFlag[toClient] = false;
         QueueDeathWeaponRestore(toClient);
+    }
+}
+
+void ClearAllGlobalDeadFlags()
+{
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        g_bGlobalDeadFlag[client] = false;
     }
 }
 
@@ -2409,6 +2504,7 @@ void ResetAllClients()
 {
     ClearAllIndependentRespawns();
     ClearAllDisconnectedStates();
+    ClearAllGlobalDeadFlags();
 
     for (int client = 1; client <= MaxClients; client++)
     {
@@ -2420,6 +2516,7 @@ void ResetAllRespawns()
 {
     ClearAllIndependentRespawns();
     ClearAllDisconnectedStates();
+    ClearAllGlobalDeadFlags();
 
     for (int client = 1; client <= MaxClients; client++)
     {
@@ -2431,6 +2528,7 @@ void ResetAllRespawns()
 void ResetClient(int client, bool clearWeapons)
 {
     ResetRespawnState(client);
+    g_bGlobalDeadFlag[client] = false;
 
     if (!clearWeapons)
     {

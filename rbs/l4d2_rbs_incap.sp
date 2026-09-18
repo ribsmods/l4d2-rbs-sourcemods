@@ -14,8 +14,7 @@
  * 8. Read each client's current SourceMod language whenever a message is sent.
  * 9. Use the L4D chat color formatting established by l4d2_rbs_block.
  */
-
-// Version 1.15.7 - Stack incap watchdog teleport cooldowns per bot/target rescue (5, 10, 15... seconds) until that rescue ends.
+// Version 1.17.2 - Allow incap self-revive mash while being revived by another Survivor.
 
 #include <sourcemod>
 #include <sdktools>
@@ -24,11 +23,9 @@
 #include <multicolors>
 #include <sourcescramble>
 
-#define PLUGIN_VERSION "1.15.7"
+#define PLUGIN_VERSION "1.17.36"
 
 #define TEAM_SURVIVOR 2
-#define SECONDARY_WEAPON_SLOT 1
-#define MAGNUM_CLIP_SIZE 8
 
 #define CRAWL_SPEED 43
 #define NORMAL_USE_RANGE 128.0
@@ -42,6 +39,14 @@
 #define BOT_TELEPORT_RECENT_SECONDS 2.0
 #define BOT_INCAP_TELEPORT_COOLDOWN_STEP_SECONDS 5.0
 #define REVIVE_BEGIN_GRACE 0.50
+#define LEDGE_BOT_SELF_REVIVE_SECONDS 30.0
+#define INCAP_BOT_SELF_REVIVE_SECONDS 30.0
+#define LEDGE_HUMAN_JUMP_PRESSES 10
+#define LEDGE_HUMAN_DECAY_INTERVAL 0.30
+#define LEDGE_SELF_REVIVE_MASH_DELAY 1.0
+#define INCAP_SELF_REVIVE_MASH_DELAY 1.0
+#define INCAP_HUMAN_JUMP_PRESSES 10
+#define INCAP_HUMAN_DECAY_INTERVAL 0.30
 
 #define CHAT_PREFIX "\x05[RBS INCAP]\x01"
 #define MAX_LANGUAGE_CODE_LENGTH 16
@@ -66,15 +71,6 @@ enum BotTaskType
     BotTask_RescueDominated
 };
 
-enum SavedSecondaryType
-{
-    SavedSecondary_None = 0,
-    SavedSecondary_Pistol,
-    SavedSecondary_DualPistols,
-    SavedSecondary_Magnum,
-    SavedSecondary_Melee,
-    SavedSecondary_Chainsaw
-};
 
 
 char g_sIncapHelpMessage[RbsIncapLanguage_Count][192] =
@@ -82,6 +78,22 @@ char g_sIncapHelpMessage[RbsIncapLanguage_Count][192] =
     "Hold \x03W\x01 to crawl and hold \x05E\x01 to help other incapacitated survivors.",
     "Mantén pulsada \x03W\x01 para arrastrarte y mantén pulsada \x05E\x01 para ayudar a otros supervivientes incapacitados.",
     "Segure \x03W\x01 para rastejar e segure \x05E\x01 para ajudar outros sobreviventes incapacitados."
+};
+
+
+char g_sLedgeSelfReviveProgress[RbsIncapLanguage_Count][192] =
+{
+    "JUMP to get up. (%d/%d)",
+    "SALTA para levantarte. (%d/%d)",
+    "PULE para se levantar. (%d/%d)"
+};
+
+
+char g_sIncapSelfReviveProgress[RbsIncapLanguage_Count][192] =
+{
+    "JUMP to get up. (%d/%d)",
+    "SALTA para levantarte. (%d/%d)",
+    "PULE para se levantar. (%d/%d)"
 };
 
 ConVar g_hAllowCrawling;
@@ -107,10 +119,20 @@ int g_iIncapWatchdogTeleportAttempts[MAXPLAYERS + 1][MAXPLAYERS + 1];
 int g_iRevivePartner[MAXPLAYERS + 1];
 float g_fReviveBeginGraceUntil[MAXPLAYERS + 1];
 
-SavedSecondaryType g_eSavedSecondary[MAXPLAYERS + 1];
-char g_sSavedMeleeScript[MAXPLAYERS + 1][64];
-bool g_bMagnumEquipQueued[MAXPLAYERS + 1];
-int g_iIncapMagnumRef[MAXPLAYERS + 1];
+float g_fLedgeGrabStartedAt[MAXPLAYERS + 1];
+int g_iLedgeJumpPresses[MAXPLAYERS + 1];
+bool g_bLedgeJumpHeld[MAXPLAYERS + 1];
+bool g_bLedgeSelfReviveTriggered[MAXPLAYERS + 1];
+bool g_bLedgeSelfReviveMashEnabled[MAXPLAYERS + 1];
+float g_fNextLedgeDecayAt[MAXPLAYERS + 1];
+
+int g_iIncapJumpPresses[MAXPLAYERS + 1];
+bool g_bIncapJumpHeld[MAXPLAYERS + 1];
+bool g_bIncapSelfReviveTriggered[MAXPLAYERS + 1];
+bool g_bIncapSelfReviveMashEnabled[MAXPLAYERS + 1];
+float g_fIncapStartedAt[MAXPLAYERS + 1];
+float g_fNextIncapDecayAt[MAXPLAYERS + 1];
+// are controlled during the mash interaction window.
 
 
 public Plugin myinfo =
@@ -160,13 +182,13 @@ public void OnPluginStart()
 
     HookEvent("player_incapacitated_start", Event_PlayerIncapacitatedStart, EventHookMode_Post);
     HookEvent("player_incapacitated", Event_PlayerIncapacitated, EventHookMode_Post);
+    HookEvent("player_ledge_grab", Event_PlayerLedgeGrab, EventHookMode_Post);
 
     HookEvent("revive_begin", Event_ReviveBegin, EventHookMode_Post);
     HookEvent("revive_end", Event_ReviveEnd, EventHookMode_Post);
     HookEvent("revive_success", Event_ReviveSuccess, EventHookMode_Post);
 
-    HookEvent("weapon_fire", Event_WeaponFire, EventHookMode_Post);
-    HookEvent("player_bot_replace", Event_PlayerBotReplace, EventHookMode_Post);
+        HookEvent("player_bot_replace", Event_PlayerBotReplace, EventHookMode_Post);
     HookEvent("bot_player_replace", Event_BotPlayerReplace, EventHookMode_Post);
 
     for (int client = 1; client <= MaxClients; client++)
@@ -186,9 +208,13 @@ public void OnPluginStart()
 public void OnAllPluginsLoaded()
 {
     if (GetFeatureStatus(FeatureType_Native, "L4D2_CommandABot") != FeatureStatus_Available
-        || GetFeatureStatus(FeatureType_Native, "L4D_FindUseEntity") != FeatureStatus_Available)
+        || GetFeatureStatus(FeatureType_Native, "L4D_FindUseEntity") != FeatureStatus_Available
+        || GetFeatureStatus(FeatureType_Native, "L4D_ReviveSurvivor") != FeatureStatus_Available
+        || GetFeatureStatus(FeatureType_Native, "L4D_StopBeingRevived") != FeatureStatus_Available)
     {
-        SetFailState("This plugin requires Left4DHooks with L4D2_CommandABot and L4D_FindUseEntity.");
+        SetFailState(
+            "This plugin requires Left4DHooks with L4D2_CommandABot, L4D_FindUseEntity, L4D_ReviveSurvivor and L4D_StopBeingRevived."
+        );
     }
 }
 
@@ -236,7 +262,6 @@ public void OnPluginEnd()
 
         if (IsClientInGame(client))
         {
-            RestoreSavedSecondary(client, true);
         }
     }
 }
@@ -303,8 +328,6 @@ void Event_PlayerIncapacitatedStart(Event event, const char[] name, bool dontBro
     {
         return;
     }
-
-    SaveCurrentSecondary(client);
 }
 
 void Event_PlayerIncapacitated(Event event, const char[] name, bool dontBroadcast)
@@ -318,12 +341,33 @@ void Event_PlayerIncapacitated(Event event, const char[] name, bool dontBroadcas
     ResetBotTask(client);
     g_fNextBotThink[client] = 0.0;
     ClearIncapWatchdogRescueStateForTarget(client);
-
-    QueueIncapMagnum(client);
+    BeginIncapSelfReviveState(client);
 
     if (!IsFakeClient(client))
     {
         PrintIncapHelp(client);
+        PrintIncapSelfReviveProgress(client);
+    }
+}
+
+void Event_PlayerLedgeGrab(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (!IsAliveSurvivor(client))
+    {
+        return;
+    }
+
+    BeginLedgeSelfReviveState(client);
+
+    if (IsBlackWhiteSurvivor(client))
+    {
+        return;
+    }
+
+    if (!IsFakeClient(client))
+    {
+        PrintLedgeSelfReviveProgress(client);
     }
 }
 
@@ -370,53 +414,33 @@ void Event_ReviveSuccess(Event event, const char[] name, bool dontBroadcast)
 
     if (subject > 0)
     {
+        ResetLedgeSelfReviveState(subject);
         EndIncapUseMask(subject, false);
         ResetBotTask(subject);
-        RequestFrame(Frame_RestoreSavedSecondary, GetClientUserId(subject));
     }
 }
 
 public void L4D2_OnRevived(int client)
 {
+    ResetLedgeSelfReviveState(client);
+    ResetIncapSelfReviveState(client);
     ClearRevivePairForClient(client);
     ClearIncapWatchdogRescueStateForTarget(client);
     EndIncapUseMask(client, false);
     ResetBotTask(client);
-    RequestFrame(Frame_RestoreSavedSecondary, GetClientUserId(client));
 }
-
-void Event_WeaponFire(Event event, const char[] name, bool dontBroadcast)
-{
-    int client = GetClientOfUserId(event.GetInt("userid"));
-    if (!IsTreatingAsIncapacitated(client))
-    {
-        return;
-    }
-
-    int weapon = GetPlayerWeaponSlot(client, SECONDARY_WEAPON_SLOT);
-    if (!IsMagnumWeapon(weapon)
-        || !HasEntProp(client, Prop_Send, "m_hActiveWeapon")
-        || GetEntPropEnt(client, Prop_Send, "m_hActiveWeapon") != weapon)
-    {
-        return;
-    }
-
-    RequestFrame(Frame_RefillIncapMagnum, GetClientUserId(client));
-}
-
 void Event_PlayerBotReplace(Event event, const char[] name, bool dontBroadcast)
 {
     int player = GetClientOfUserId(event.GetInt("player"));
     int bot = GetClientOfUserId(event.GetInt("bot"));
 
-    TransferIncapWeaponState(player, bot);
     TransferSafePositionState(player, bot);
+    TransferLedgeSelfReviveState(player, bot);
     ResetBotTask(player);
     ResetBotTask(bot);
 
     if (IsIncapacitatedSurvivor(bot))
     {
-        QueueIncapMagnum(bot);
         RestartBotTaskTiming(bot);
     }
 }
@@ -426,14 +450,13 @@ void Event_BotPlayerReplace(Event event, const char[] name, bool dontBroadcast)
     int player = GetClientOfUserId(event.GetInt("player"));
     int bot = GetClientOfUserId(event.GetInt("bot"));
 
-    TransferIncapWeaponState(bot, player);
     TransferSafePositionState(bot, player);
+    TransferLedgeSelfReviveState(bot, player);
     ResetBotTask(bot);
     ResetBotTask(player);
 
     if (IsIncapacitatedSurvivor(player))
     {
-        QueueIncapMagnum(player);
     }
 }
 
@@ -450,19 +473,41 @@ void EnableCrawling()
     }
 }
 
+
+
 public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3], float angles[3], int &weapon)
 {
     if (!IsAliveSurvivor(client))
     {
+        ResetLedgeSelfReviveState(client);
         EndIncapUseMask(client, false);
         ResetBotTask(client);
         return Plugin_Continue;
     }
 
+    if (IsLedgeHanging(client))
+    {
+        ProcessLedgeSelfRevive(client, buttons);
+    }
+    else
+    {
+        ResetLedgeSelfReviveState(client);
+    }
+
     bool treatingAsIncap = IsTreatingAsIncapacitated(client);
     if (treatingAsIncap)
     {
-        MaintainIncapMagnum(client);
+    }
+
+
+    if (IsTreatingAsIncapacitated(client)
+        && !IsLedgeHanging(client)
+        && !IsControlledByInfected(client))
+    {
+        // Allow self-revive mashing while another Survivor is reviving this
+        // player. The normal revive will still continue, but successful jumps
+        // can bring the player back faster.
+        ProcessIncapSelfRevive(client, buttons);
     }
 
     if (IsFakeClient(client))
@@ -915,29 +960,10 @@ public Action Timer_GlobalBotTeleport(Handle timer)
     // 4. Incapacitated bot -> dominated human Survivor.
     TeleportBotsToDominatedTargets(false, true, usedBots);
 
-    // 5. Standing bot -> ledge-hanging bot.
-    TeleportBotsToLedgeTargets(true, false, usedBots);
-
-    // 6. Standing bot -> ledge-hanging human Survivor.
-    TeleportBotsToLedgeTargets(false, false, usedBots);
-
-    // 7. Incapacitated bot -> ledge-hanging bot.
-    TeleportBotsToLedgeTargets(true, true, usedBots);
-
-    // 8. Incapacitated bot -> ledge-hanging human Survivor.
-    TeleportBotsToLedgeTargets(false, true, usedBots);
-
-    // 9. Standing bot -> incapacitated bot.
-    TeleportBotsToIncapacitatedTargets(true, false, usedBots);
+    // 5-8. Ledge rescue teleport disabled.
+    // The incap mash/self-revive system now handles ledge situations.
 
     // 10. Standing bot -> incapacitated human Survivor.
-    TeleportBotsToIncapacitatedTargets(false, false, usedBots);
-
-    // 11. Incapacitated bot -> incapacitated bot.
-    TeleportBotsToIncapacitatedTargets(true, true, usedBots);
-
-    // 12. Incapacitated bot -> incapacitated human Survivor.
-    TeleportBotsToIncapacitatedTargets(false, true, usedBots);
 
     return Plugin_Continue;
 }
@@ -1054,77 +1080,6 @@ void TeleportBotsToDominatedTargets(
                 botIncapacitated,
                 true,
                 BotTask_RescueDominated
-            ))
-        {
-            ReserveWatchdogPair(bot, target, usedBots);
-        }
-    }
-}
-
-void TeleportBotsToLedgeTargets(
-    bool targetBots,
-    bool botIncapacitated,
-    bool usedBots[MAXPLAYERS + 1]
-)
-{
-    for (int target = 1; target <= MaxClients; target++)
-    {
-        if (!IsValidWatchdogLedgeTarget(target)
-            || IsFakeClient(target) != targetBots
-            || HasBotReservedForLedgeTarget(target))
-        {
-            continue;
-        }
-
-        int bot = FindNearestWatchdogBot(
-            target,
-            botIncapacitated,
-            false,
-            usedBots
-        );
-        if (bot <= 0)
-        {
-            continue;
-        }
-
-        if (TeleportWatchdogBotToLedge(bot, target, botIncapacitated))
-        {
-            ReserveWatchdogPair(bot, target, usedBots);
-        }
-    }
-}
-
-void TeleportBotsToIncapacitatedTargets(
-    bool targetBots,
-    bool botIncapacitated,
-    bool usedBots[MAXPLAYERS + 1]
-)
-{
-    for (int target = 1; target <= MaxClients; target++)
-    {
-        if (!IsValidWatchdogIncapacitatedTarget(target)
-            || IsFakeClient(target) != targetBots)
-        {
-            continue;
-        }
-
-        int bot = FindNearestWatchdogBot(
-            target,
-            botIncapacitated,
-            false,
-            usedBots
-        );
-        if (bot <= 0)
-        {
-            continue;
-        }
-
-        if (TeleportWatchdogBotToSafePosition(
-                bot,
-                target,
-                botIncapacitated,
-                false,
-                BotTask_ReviveIncapacitated
             ))
         {
             ReserveWatchdogPair(bot, target, usedBots);
@@ -1276,50 +1231,6 @@ bool WasWatchdogBotRecentlyTeleported(int bot)
         < BOT_TELEPORT_RECENT_SECONDS;
 }
 
-bool TeleportWatchdogBotToLedge(
-    int bot,
-    int target,
-    bool botIncapacitated
-)
-{
-    if (!IsValidWatchdogLedgeTarget(target)
-        || !IsAvailableWatchdogBot(
-            bot,
-            botIncapacitated,
-            target,
-            false
-        ))
-    {
-        return false;
-    }
-
-    ResetBotTask(bot);
-    EndIncapUseMask(bot, true);
-
-    float destination[3];
-    if (!GetWatchdogSafeDestination(target, destination))
-    {
-        return false;
-    }
-
-    if (!IsValidWatchdogLedgeTarget(target)
-        || !IsAvailableWatchdogBot(
-            bot,
-            botIncapacitated,
-            target,
-            false
-        ))
-    {
-        return false;
-    }
-
-    TeleportEntity(bot, destination, NULL_VECTOR, NULL_VECTOR);
-    g_fLastWatchdogTeleportAt[bot] = GetGameTime();
-    g_iLedgeRescueTarget[bot] = target;
-    g_fNextBotThink[bot] = 0.0;
-    return true;
-}
-
 bool TeleportWatchdogBotToSafePosition(
     int bot,
     int target,
@@ -1445,14 +1356,6 @@ bool IsValidWatchdogDominatedTarget(int target)
         && IsControlledByInfected(target);
 }
 
-bool IsValidWatchdogLedgeTarget(int target)
-{
-    return IsLedgeHanging(target)
-        && g_bHasLastSafePosition[target]
-        && !IsControlledByInfected(target)
-        && !IsReviveProtected(target);
-}
-
 bool IsValidWatchdogIncapacitatedTarget(int target)
 {
     return IsTreatingAsIncapacitated(target)
@@ -1460,20 +1363,6 @@ bool IsValidWatchdogIncapacitatedTarget(int target)
         && !IsControlledByInfected(target)
         && g_bHasLastSafePosition[target]
         && !IsReviveProtected(target);
-}
-
-bool HasBotReservedForLedgeTarget(int target)
-{
-    for (int bot = 1; bot <= MaxClients; bot++)
-    {
-        if (g_iLedgeRescueTarget[bot] == target
-            && IsBotReservedForLedgeRescue(bot))
-        {
-            return true;
-        }
-    }
-
-    return false;
 }
 
 bool IsBotReservedForLedgeRescue(int bot)
@@ -1864,21 +1753,32 @@ public Action OnSurvivorTakeDamage(
 
 bool IsReviveProtected(int client)
 {
-    int target = GetClientReviveTarget(client);
-    if (IsAliveSurvivor(target))
+    // Only protect a real human survivor who is the revive target.
+    // The reviver is never protected.
+    if (!IsClientInGame(client)
+        || IsFakeClient(client))
     {
-        return true;
-    }
-
-    int owner = GetReviveOwner(client);
-    if (IsAliveSurvivor(owner))
-    {
-        return true;
+        return false;
     }
 
     int partner = g_iRevivePartner[client];
-    return IsAliveSurvivor(partner)
-        && GetGameTime() <= g_fReviveBeginGraceUntil[client];
+
+    if (partner <= 0
+        || partner > MaxClients
+        || !IsClientInGame(partner)
+        || !IsFakeClient(partner))
+    {
+        // This also prevents protecting the reviver or bot targets.
+        return false;
+    }
+
+    // The protected player must be the incapacitated subject of a real player revive.
+    if (GetGameTime() > g_fReviveBeginGraceUntil[client])
+    {
+        return false;
+    }
+
+    return true;
 }
 
 void SetRevivePair(int reviver, int subject)
@@ -1931,258 +1831,6 @@ void ClearRevivePairForClient(int client)
         g_fReviveBeginGraceUntil[partner] = 0.0;
     }
 }
-
-void QueueIncapMagnum(int client)
-{
-    if (!IsAliveSurvivor(client) || g_bMagnumEquipQueued[client])
-    {
-        return;
-    }
-
-    g_bMagnumEquipQueued[client] = true;
-    RequestFrame(Frame_EquipIncapMagnum, GetClientUserId(client));
-}
-
-public void Frame_EquipIncapMagnum(any userId)
-{
-    int client = GetClientOfUserId(userId);
-    if (client <= 0 || client > MaxClients)
-    {
-        return;
-    }
-
-    g_bMagnumEquipQueued[client] = false;
-
-    if (!IsTreatingAsIncapacitated(client))
-    {
-        return;
-    }
-
-    SaveCurrentSecondary(client);
-
-    int current = GetPlayerWeaponSlot(client, SECONDARY_WEAPON_SLOT);
-    if (!IsMagnumWeapon(current))
-    {
-        RemoveWeaponEntity(client, current);
-
-        int magnum = GivePlayerItem(client, "weapon_pistol_magnum");
-        if (magnum > MaxClients && IsValidEntity(magnum))
-        {
-            EquipPlayerWeapon(client, magnum);
-            g_iIncapMagnumRef[client] = EntIndexToEntRef(magnum);
-            SetWeaponClip(magnum, MAGNUM_CLIP_SIZE);
-        }
-    }
-    else
-    {
-        g_iIncapMagnumRef[client] = EntIndexToEntRef(current);
-        SetWeaponClip(current, MAGNUM_CLIP_SIZE);
-    }
-}
-
-public void Frame_RefillIncapMagnum(any userId)
-{
-    int client = GetClientOfUserId(userId);
-    if (!IsTreatingAsIncapacitated(client))
-    {
-        return;
-    }
-
-    MaintainIncapMagnum(client);
-}
-
-void MaintainIncapMagnum(int client)
-{
-    int magnum = GetPlayerWeaponSlot(client, SECONDARY_WEAPON_SLOT);
-    if (!IsMagnumWeapon(magnum))
-    {
-        QueueIncapMagnum(client);
-        return;
-    }
-
-    g_iIncapMagnumRef[client] = EntIndexToEntRef(magnum);
-    SetWeaponClip(magnum, MAGNUM_CLIP_SIZE);
-}
-
-void SaveCurrentSecondary(int client)
-{
-    if (!IsAliveSurvivor(client)
-        || g_eSavedSecondary[client] != SavedSecondary_None)
-    {
-        return;
-    }
-
-    int weapon = GetPlayerWeaponSlot(client, SECONDARY_WEAPON_SLOT);
-    if (weapon <= MaxClients || !IsValidEntity(weapon))
-    {
-        return;
-    }
-
-    char classname[64];
-    GetEntityClassname(weapon, classname, sizeof(classname));
-
-    if (StrEqual(classname, "weapon_pistol_magnum", false))
-    {
-        g_eSavedSecondary[client] = SavedSecondary_Magnum;
-    }
-    else if (StrEqual(classname, "weapon_pistol", false))
-    {
-        g_eSavedSecondary[client] = IsDualPistol(weapon, client)
-            ? SavedSecondary_DualPistols
-            : SavedSecondary_Pistol;
-    }
-    else if (StrEqual(classname, "weapon_melee", false))
-    {
-        g_eSavedSecondary[client] = SavedSecondary_Melee;
-        GetMeleeScriptName(weapon, g_sSavedMeleeScript[client], sizeof(g_sSavedMeleeScript[]));
-    }
-    else if (StrEqual(classname, "weapon_chainsaw", false))
-    {
-        g_eSavedSecondary[client] = SavedSecondary_Chainsaw;
-    }
-}
-
-public void Frame_RestoreSavedSecondary(any userId)
-{
-    int client = GetClientOfUserId(userId);
-    if (!IsAliveSurvivor(client) || IsTreatingAsIncapacitated(client))
-    {
-        return;
-    }
-
-    RestoreSavedSecondary(client, false);
-}
-
-void RestoreSavedSecondary(int client, bool force)
-{
-    if (client <= 0
-        || client > MaxClients
-        || !IsClientInGame(client)
-        || g_eSavedSecondary[client] == SavedSecondary_None)
-    {
-        return;
-    }
-
-    if (!force && IsTreatingAsIncapacitated(client))
-    {
-        return;
-    }
-
-    SavedSecondaryType saved = g_eSavedSecondary[client];
-    char meleeScript[64];
-    strcopy(meleeScript, sizeof(meleeScript), g_sSavedMeleeScript[client]);
-
-    int current = GetPlayerWeaponSlot(client, SECONDARY_WEAPON_SLOT);
-
-    // The game can restore the original secondary before this frame executes.
-    // If it already matches the saved weapon, keep it instead of giving a duplicate.
-    if (DoesSecondaryMatchSaved(client, current, saved, meleeScript))
-    {
-        ClearSavedSecondary(client);
-        return;
-    }
-
-    if (saved == SavedSecondary_Magnum)
-    {
-        ClearSavedSecondary(client);
-        return;
-    }
-
-    // Remove whatever currently occupies the secondary slot before recreating
-    // the saved weapon. This also removes the temporary incapacitated Magnum.
-    RemoveWeaponEntity(client, current);
-
-    switch (saved)
-    {
-        case SavedSecondary_Pistol:
-        {
-            GiveAndEquipWeapon(client, "weapon_pistol");
-        }
-
-        case SavedSecondary_DualPistols:
-        {
-            GiveAndEquipWeapon(client, "weapon_pistol");
-            GiveAndEquipWeapon(client, "weapon_pistol");
-        }
-
-        case SavedSecondary_Melee:
-        {
-            if (meleeScript[0] != '\0')
-            {
-                GiveItemByCommand(client, meleeScript);
-            }
-        }
-
-        case SavedSecondary_Chainsaw:
-        {
-            GiveAndEquipWeapon(client, "weapon_chainsaw");
-        }
-    }
-
-    if (GetPlayerWeaponSlot(client, SECONDARY_WEAPON_SLOT) <= MaxClients)
-    {
-        GiveAndEquipWeapon(client, "weapon_pistol");
-    }
-
-    ClearSavedSecondary(client);
-}
-
-bool DoesSecondaryMatchSaved(
-    int client,
-    int weapon,
-    SavedSecondaryType saved,
-    const char[] meleeScript
-)
-{
-    if (weapon <= MaxClients || !IsValidEntity(weapon))
-    {
-        return false;
-    }
-
-    char classname[64];
-    GetEntityClassname(weapon, classname, sizeof(classname));
-
-    switch (saved)
-    {
-        case SavedSecondary_Pistol:
-        {
-            return StrEqual(classname, "weapon_pistol", false)
-                && !IsDualPistol(weapon, client);
-        }
-
-        case SavedSecondary_DualPistols:
-        {
-            return StrEqual(classname, "weapon_pistol", false)
-                && IsDualPistol(weapon, client);
-        }
-
-        case SavedSecondary_Magnum:
-        {
-            return StrEqual(classname, "weapon_pistol_magnum", false);
-        }
-
-        case SavedSecondary_Melee:
-        {
-            if (!StrEqual(classname, "weapon_melee", false))
-            {
-                return false;
-            }
-
-            char currentScript[64];
-            GetMeleeScriptName(weapon, currentScript, sizeof(currentScript));
-            return meleeScript[0] != '\0'
-                && StrEqual(currentScript, meleeScript, false);
-        }
-
-        case SavedSecondary_Chainsaw:
-        {
-            return StrEqual(classname, "weapon_chainsaw", false);
-        }
-    }
-
-    return false;
-}
-
 void TransferSafePositionState(int source, int destination)
 {
     if (source <= 0
@@ -2220,158 +1868,6 @@ void ClearSafePositionState(int client)
         {
             g_iLedgeRescueTarget[bot] = 0;
         }
-    }
-}
-
-void TransferIncapWeaponState(int source, int destination)
-{
-    if (source <= 0
-        || source > MaxClients
-        || destination <= 0
-        || destination > MaxClients)
-    {
-        return;
-    }
-
-    g_eSavedSecondary[destination] = g_eSavedSecondary[source];
-    strcopy(
-        g_sSavedMeleeScript[destination],
-        sizeof(g_sSavedMeleeScript[]),
-        g_sSavedMeleeScript[source]
-    );
-    g_iIncapMagnumRef[destination] = g_iIncapMagnumRef[source];
-
-    ClearSavedSecondary(source);
-}
-
-void ClearSavedSecondary(int client)
-{
-    if (client <= 0 || client > MaxClients)
-    {
-        return;
-    }
-
-    g_eSavedSecondary[client] = SavedSecondary_None;
-    g_sSavedMeleeScript[client][0] = '\0';
-    g_bMagnumEquipQueued[client] = false;
-    g_iIncapMagnumRef[client] = INVALID_ENT_REFERENCE;
-}
-
-bool IsDualPistol(int weapon, int client)
-{
-    if (weapon > MaxClients && IsValidEntity(weapon))
-    {
-        if (HasEntProp(weapon, Prop_Send, "m_isDualWielding"))
-        {
-            return GetEntProp(weapon, Prop_Send, "m_isDualWielding", 1) != 0;
-        }
-
-        if (HasEntProp(weapon, Prop_Data, "m_isDualWielding"))
-        {
-            return GetEntProp(weapon, Prop_Data, "m_isDualWielding", 1) != 0;
-        }
-    }
-
-    if (IsClientInGame(client) && HasEntProp(client, Prop_Send, "m_hasDualWeapons"))
-    {
-        return GetEntProp(client, Prop_Send, "m_hasDualWeapons", 1) != 0;
-    }
-
-    return false;
-}
-
-void GetMeleeScriptName(int weapon, char[] scriptName, int maxLength)
-{
-    scriptName[0] = '\0';
-
-    if (weapon <= MaxClients || !IsValidEntity(weapon))
-    {
-        return;
-    }
-
-    if (HasEntProp(weapon, Prop_Data, "m_strMapSetScriptName"))
-    {
-        GetEntPropString(weapon, Prop_Data, "m_strMapSetScriptName", scriptName, maxLength);
-    }
-    else if (HasEntProp(weapon, Prop_Send, "m_strMapSetScriptName"))
-    {
-        GetEntPropString(weapon, Prop_Send, "m_strMapSetScriptName", scriptName, maxLength);
-    }
-}
-
-void GiveAndEquipWeapon(int client, const char[] classname)
-{
-    if (!IsAliveSurvivor(client))
-    {
-        return;
-    }
-
-    int weapon = GivePlayerItem(client, classname);
-    if (weapon > MaxClients && IsValidEntity(weapon))
-    {
-        EquipPlayerWeapon(client, weapon);
-    }
-}
-
-void GiveItemByCommand(int client, const char[] itemName)
-{
-    if (!IsAliveSurvivor(client) || itemName[0] == '\0')
-    {
-        return;
-    }
-
-    int flags = GetCommandFlags("give");
-    if (flags == -1)
-    {
-        return;
-    }
-
-    SetCommandFlags("give", flags & ~FCVAR_CHEAT);
-    FakeClientCommand(client, "give %s", itemName);
-    SetCommandFlags("give", flags);
-}
-
-void RemoveWeaponEntity(int client, int weapon)
-{
-    if (weapon <= MaxClients || !IsValidEntity(weapon))
-    {
-        return;
-    }
-
-    RemovePlayerItem(client, weapon);
-
-    if (IsValidEntity(weapon))
-    {
-        RemoveEntity(weapon);
-    }
-}
-
-bool IsMagnumWeapon(int weapon)
-{
-    if (weapon <= MaxClients || !IsValidEntity(weapon))
-    {
-        return false;
-    }
-
-    char classname[64];
-    GetEntityClassname(weapon, classname, sizeof(classname));
-    return StrEqual(classname, "weapon_pistol_magnum", false);
-}
-
-void SetWeaponClip(int weapon, int clip)
-{
-    if (weapon <= MaxClients || !IsValidEntity(weapon))
-    {
-        return;
-    }
-
-    if (HasEntProp(weapon, Prop_Data, "m_iClip1"))
-    {
-        SetEntProp(weapon, Prop_Data, "m_iClip1", clip);
-    }
-    else if (HasEntProp(weapon, Prop_Send, "m_iClip1"))
-    {
-        SetEntProp(weapon, Prop_Send, "m_iClip1", clip);
     }
 }
 
@@ -2553,6 +2049,386 @@ int GetSendPropEntityOrDefault(int client, const char[] prop, int defaultValue)
     return defaultValue;
 }
 
+void BeginLedgeSelfReviveState(int client)
+{
+    if (!IsAliveSurvivor(client))
+    {
+        return;
+    }
+
+    // Black and white survivors cannot enter the ledge self-revive system.
+    // Do this before the hint/counter state is created.
+    if (IsBlackWhiteSurvivor(client))
+    {
+        ResetLedgeSelfReviveState(client);
+        return;
+    }
+
+    float now = GetGameTime();
+
+    g_fLedgeGrabStartedAt[client] = now;
+    g_iLedgeJumpPresses[client] = 0;
+    g_bLedgeJumpHeld[client] = false;
+    g_bLedgeSelfReviveTriggered[client] = false;
+    g_bLedgeSelfReviveMashEnabled[client] = false;
+    g_fNextLedgeDecayAt[client] = now + LEDGE_HUMAN_DECAY_INTERVAL;
+}
+
+void ResetLedgeSelfReviveState(int client)
+{
+    if (client <= 0 || client > MaxClients)
+    {
+        return;
+    }
+
+    g_fLedgeGrabStartedAt[client] = 0.0;
+    g_iLedgeJumpPresses[client] = 0;
+    g_bLedgeJumpHeld[client] = false;
+    g_bLedgeSelfReviveTriggered[client] = false;
+    g_fNextLedgeDecayAt[client] = 0.0;
+}
+
+void TransferLedgeSelfReviveState(int fromClient, int toClient)
+{
+    if (fromClient <= 0
+        || fromClient > MaxClients
+        || toClient <= 0
+        || toClient > MaxClients)
+    {
+        return;
+    }
+
+    g_fLedgeGrabStartedAt[toClient] = g_fLedgeGrabStartedAt[fromClient];
+    g_iLedgeJumpPresses[toClient] = g_iLedgeJumpPresses[fromClient];
+    g_bLedgeJumpHeld[toClient] = false;
+    g_bLedgeSelfReviveTriggered[toClient] =
+        g_bLedgeSelfReviveTriggered[fromClient];
+    g_fNextLedgeDecayAt[toClient] = g_fNextLedgeDecayAt[fromClient];
+
+    ResetLedgeSelfReviveState(fromClient);
+}
+
+void ProcessLedgeSelfRevive(int client, int buttons)
+{
+    if (!IsLedgeHanging(client)
+        || g_bLedgeSelfReviveTriggered[client])
+    {
+        return;
+    }
+
+    // Black and white survivors cannot use ledge mash/self revive again.
+    if (IsBlackWhiteSurvivor(client))
+    {
+        return;
+    }
+
+    if (g_fLedgeGrabStartedAt[client] <= 0.0)
+    {
+        BeginLedgeSelfReviveState(client);
+
+        if (!IsFakeClient(client))
+        {
+            PrintLedgeSelfReviveProgress(client);
+        }
+    }
+
+    // Give the default hint text one second to appear before accepting mash input.
+    // This prevents the first SPACE presses from fighting the hint display.
+    if (!g_bLedgeSelfReviveMashEnabled[client]
+        && (GetGameTime() - g_fLedgeGrabStartedAt[client]) >= LEDGE_SELF_REVIVE_MASH_DELAY)
+    {
+        g_bLedgeSelfReviveMashEnabled[client] = true;
+    }
+
+    if (IsFakeClient(client))
+    {
+        if (IsBlackWhiteSurvivor(client))
+        {
+            return;
+        }
+
+        if ((GetGameTime() - g_fLedgeGrabStartedAt[client])
+            >= LEDGE_BOT_SELF_REVIVE_SECONDS)
+        {
+            PerformLedgeSelfRevive(client);
+        }
+
+        return;
+    }
+
+    ApplyLedgeJumpDecay(client);
+
+    bool jumpDown = (buttons & IN_JUMP) != 0;
+
+    if (jumpDown && !g_bLedgeJumpHeld[client] && g_bLedgeSelfReviveMashEnabled[client])
+    {
+        g_iLedgeJumpPresses[client]++;
+        if (g_iLedgeJumpPresses[client] >= 3)
+        {
+                }
+
+        if (g_iLedgeJumpPresses[client] >= LEDGE_HUMAN_JUMP_PRESSES)
+        {
+            PerformLedgeSelfRevive(client);
+            return;
+        }
+
+        PrintLedgeSelfReviveProgress(client);
+    }
+
+    g_bLedgeJumpHeld[client] = jumpDown;
+}
+
+void ApplyLedgeJumpDecay(int client)
+{
+    if (client <= 0
+        || client > MaxClients
+        || IsFakeClient(client)
+        || !IsLedgeHanging(client)
+        || g_fNextLedgeDecayAt[client] <= 0.0)
+    {
+        return;
+    }
+
+    float now = GetGameTime();
+    bool changed = false;
+
+    /*
+     * Drain one stored jump every 0.20 seconds. Use a loop so server hitching
+     * cannot let a player preserve progress that should already have decayed.
+     */
+    while (now >= g_fNextLedgeDecayAt[client])
+    {
+        if (g_iLedgeJumpPresses[client] > 0)
+        {
+            g_iLedgeJumpPresses[client]--;
+            changed = true;
+        }
+
+        g_fNextLedgeDecayAt[client] += LEDGE_HUMAN_DECAY_INTERVAL;
+    }
+
+    if (changed)
+    {
+        PrintLedgeSelfReviveProgress(client);
+    }
+}
+
+
+void PerformLedgeSelfRevive(int client)
+{
+    if (!IsLedgeHanging(client)
+        || g_bLedgeSelfReviveTriggered[client])
+    {
+        return;
+    }
+
+    g_bLedgeSelfReviveTriggered[client] = true;
+
+    if (IsBeingRevived(client))
+    {
+        L4D_StopBeingRevived(client, false);
+    }
+
+    ApplySelfReviveBlackWhite(client);
+    L4D_ReviveSurvivor(client);
+}
+
+void PrintLedgeSelfReviveProgress(int client)
+{
+    if (client <= 0
+        || client > MaxClients
+        || !IsClientInGame(client)
+        || IsFakeClient(client))
+    {
+        return;
+    }
+
+    RbsIncapLanguage language = GetRbsIncapLanguage(client);
+
+    PrintHintText(
+        client,
+        g_sLedgeSelfReviveProgress[language],
+        g_iLedgeJumpPresses[client],
+        LEDGE_HUMAN_JUMP_PRESSES
+    );
+}
+
+
+void BeginIncapSelfReviveState(int client)
+{
+    if (!IsAliveSurvivor(client))
+    {
+        return;
+    }
+
+    g_fIncapStartedAt[client] = GetGameTime();
+    g_iIncapJumpPresses[client] = 0;
+    g_bIncapJumpHeld[client] = false;
+    g_bIncapSelfReviveTriggered[client] = false;
+    g_bIncapSelfReviveMashEnabled[client] = false;
+    g_fNextIncapDecayAt[client] = GetGameTime() + INCAP_HUMAN_DECAY_INTERVAL;
+}
+
+void ResetIncapSelfReviveState(int client)
+{
+    if (client <= 0 || client > MaxClients)
+    {
+        return;
+    }
+
+    g_fIncapStartedAt[client] = 0.0;
+    g_iIncapJumpPresses[client] = 0;
+    g_bIncapJumpHeld[client] = false;
+    g_bIncapSelfReviveTriggered[client] = false;
+    g_bIncapSelfReviveMashEnabled[client] = false;
+    g_fNextIncapDecayAt[client] = 0.0;
+}
+
+
+void ApplySelfReviveBlackWhite(int client)
+{
+    if (client <= 0
+        || !IsClientInGame(client)
+        || !HasEntProp(client, Prop_Send, "m_currentReviveCount"))
+    {
+        return;
+    }
+
+    ConVar maxIncaps = FindConVar("survivor_max_incapacitated_count");
+    int maxCount = 2;
+
+    if (maxIncaps != null)
+    {
+        maxCount = maxIncaps.IntValue;
+    }
+
+    SetEntProp(client, Prop_Send, "m_currentReviveCount", maxCount);
+
+    if (HasEntProp(client, Prop_Send, "m_bIsOnThirdStrike"))
+    {
+        SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", 1);
+    }
+}
+
+bool IsBlackWhiteSurvivor(int client)
+{
+    if (client <= 0
+        || !IsClientInGame(client)
+        || !HasEntProp(client, Prop_Send, "m_currentReviveCount"))
+    {
+        return false;
+    }
+
+    ConVar maxIncaps = FindConVar("survivor_max_incapacitated_count");
+    int maxCount = 2;
+
+    if (maxIncaps != null)
+    {
+        maxCount = maxIncaps.IntValue;
+    }
+
+    return GetEntProp(client, Prop_Send, "m_currentReviveCount") >= maxCount;
+}
+
+void ProcessIncapSelfRevive(int client, int buttons)
+{
+    if (!IsIncapacitatedSurvivor(client)
+        || g_bIncapSelfReviveTriggered[client])
+    {
+        return;
+    }
+
+    float now = GetGameTime();
+
+    if (IsFakeClient(client))
+    {
+        if (IsBlackWhiteSurvivor(client))
+        {
+            return;
+        }
+
+        if (g_fIncapStartedAt[client] > 0.0
+            && now - g_fIncapStartedAt[client] >= INCAP_BOT_SELF_REVIVE_SECONDS)
+        {
+            g_bIncapSelfReviveTriggered[client] = true;
+            ApplySelfReviveBlackWhite(client);
+            L4D_ReviveSurvivor(client);
+        }
+
+        return;
+    }
+
+    if (!g_bIncapSelfReviveMashEnabled[client]
+        && now - g_fIncapStartedAt[client] >= INCAP_SELF_REVIVE_MASH_DELAY)
+    {
+        g_bIncapSelfReviveMashEnabled[client] = true;
+    }
+
+    if (!g_bIncapSelfReviveMashEnabled[client])
+    {
+        g_bIncapJumpHeld[client] = (buttons & IN_JUMP) != 0;
+        return;
+    }
+
+    ApplyIncapJumpDecay(client);
+
+    bool jumpDown = (buttons & IN_JUMP) != 0;
+
+    if (jumpDown && !g_bIncapJumpHeld[client])
+    {
+        g_iIncapJumpPresses[client]++;
+        if (g_iIncapJumpPresses[client] >= 3)
+        {
+                }
+
+        if (g_iIncapJumpPresses[client] >= INCAP_HUMAN_JUMP_PRESSES)
+        {
+            g_bIncapSelfReviveTriggered[client] = true;
+            ApplySelfReviveBlackWhite(client);
+            L4D_ReviveSurvivor(client);
+            return;
+        }
+
+        PrintIncapSelfReviveProgress(client);
+    }
+
+    g_bIncapJumpHeld[client] = jumpDown;
+}
+
+void ApplyIncapJumpDecay(int client)
+{
+    float now = GetGameTime();
+
+    while (now >= g_fNextIncapDecayAt[client])
+    {
+        if (g_iIncapJumpPresses[client] > 0)
+        {
+            g_iIncapJumpPresses[client]--;
+            PrintIncapSelfReviveProgress(client);
+        }
+
+        g_fNextIncapDecayAt[client] += INCAP_HUMAN_DECAY_INTERVAL;
+    }
+}
+
+void PrintIncapSelfReviveProgress(int client)
+{
+    if (!IsClientInGame(client) || IsFakeClient(client))
+    {
+        return;
+    }
+
+    RbsIncapLanguage language = GetRbsIncapLanguage(client);
+
+    PrintHintText(
+        client,
+        g_sIncapSelfReviveProgress[language],
+        g_iIncapJumpPresses[client],
+        INCAP_HUMAN_JUMP_PRESSES
+    );
+}
+
 void PrintIncapHelp(int client)
 {
     if (client <= 0
@@ -2606,6 +2482,7 @@ void ResetClientState(int client, bool restoreWeapon)
     }
 
     ClearRevivePairForClient(client);
+    ResetLedgeSelfReviveState(client);
     ResetBotTask(client);
     EndIncapUseMask(client, false);
     ClearSafePositionState(client);
@@ -2614,10 +2491,8 @@ void ResetClientState(int client, bool restoreWeapon)
 
     if (restoreWeapon && IsClientInGame(client))
     {
-        RestoreSavedSecondary(client, true);
     }
     else
     {
-        ClearSavedSecondary(client);
     }
 }

@@ -9,7 +9,7 @@
  * Free Software Foundation, either version 3 of the License, or any later version.
  */
 
-#define PLUGIN_VERSION "1.0.5"
+#define PLUGIN_VERSION "1.0.14"
 
 #pragma semicolon 1
 #pragma newdecls required
@@ -25,6 +25,9 @@ float g_fItemTransferCooldown = 30.0;
 float g_fAfkBotTransferGrace = 300.0;
 float g_fRespawnTransferDelay = 10.0;
 float g_fAutoTransferRange = 750.0; // Approximately three car lengths.
+float g_fVisibleTransferLookDuration = 1.00;
+float g_fVisibleTransferEquipDuration = 1.00;
+float g_fVisibleTransferLookInterval = 0.05;
 
 #define M60_TRANSFER_RESERVE_AMMO 500
 #define GL_TRANSFER_RESERVE_AMMO 50
@@ -39,6 +42,12 @@ enum ItemCooldownType
     ItemCooldown_Count
 };
 
+enum VisualTransferMode
+{
+    VisualTransfer_Slot = 0,
+    VisualTransfer_Swap
+};
+
 Handle g_hMainTimer;
 float g_fNextAction[MAXPLAYERS + 1];
 bool g_bAwaitingRespawn[MAXPLAYERS + 1];
@@ -46,6 +55,8 @@ float g_fRespawnTransferBlockedUntil[MAXPLAYERS + 1];
 float g_fAfkBotTransferBlockedUntil[MAXPLAYERS + 1];
 float g_fItemTransferBlockedUntil[MAXPLAYERS + 1][ItemCooldown_Count];
 bool g_bThrowableCooldownFromMolotov[MAXPLAYERS + 1];
+bool g_bVisibleTransferActive[MAXPLAYERS + 1];
+bool g_bVisibleTransferItemEquipped[MAXPLAYERS + 1];
 
 // Read-only manual policy mirrored from rtransfer. btransfer never returns these
 // items and never bypasses its natural item-use cooldown; it only avoids
@@ -383,6 +394,8 @@ void ResetClientState(int client)
     g_fRespawnTransferBlockedUntil[client] = 0.0;
     g_fAfkBotTransferBlockedUntil[client] = 0.0;
     g_bThrowableCooldownFromMolotov[client] = false;
+    g_bVisibleTransferActive[client] = false;
+    g_bVisibleTransferItemEquipped[client] = false;
 
     for (int type = 0; type < view_as<int>(ItemCooldown_Count); type++)
     {
@@ -622,7 +635,11 @@ void RunAutomaticTransfers()
                     continue;
                 }
 
-                if (TransferSlot(bot, player, slot))
+                if (BeginVisibleBotTransfer(
+                    bot,
+                    player,
+                    slot,
+                    VisualTransfer_Slot))
                 {
                     transferred = true;
                     break;
@@ -705,7 +722,11 @@ bool TryAutomaticMeleeTransfer(int bot, int player)
         return false;
     }
 
-    return SwapSlots(player, bot, secondarySlot);
+    return BeginVisibleBotTransfer(
+        bot,
+        player,
+        secondarySlot,
+        VisualTransfer_Swap);
 }
 
 void RunAutomaticMapGrabs()
@@ -727,29 +748,10 @@ void RunAutomaticMapGrabs()
             int slot = g_iSlotPriority[index];
             int currentWeapon = GetPlayerWeaponSlot(bot, slot);
 
-            // Normally never replace an occupied slot. Slot 3 is the one
-            // exception: an incendiary pack, explosive pack, or defib may be
-            // dropped for an available medkit outside the starting saferoom.
+            // Never replace anything the bot already has. Automatic map
+            // pickup is strictly empty-slot-only for every inventory slot.
             if (currentWeapon != -1)
             {
-                if (slot != view_as<int>(L4DWeaponSlot_FirstAid)
-                    || !CanReplaceFirstAidWithMedkit(currentWeapon))
-                {
-                    continue;
-                }
-
-                int medkit = FindMapPickupForSlot(slot, bot, now);
-                if (medkit == -1 || L4D2_GetWeaponId(medkit) != L4D2WeaponId_FirstAidKit)
-                {
-                    continue;
-                }
-
-                if (ReplaceFirstAidWithMapMedkit(bot, currentWeapon, medkit))
-                {
-                    SetActionCooldown(bot);
-                    break;
-                }
-
                 continue;
             }
 
@@ -767,6 +769,308 @@ void RunAutomaticMapGrabs()
         }
     }
 }
+
+bool BeginVisibleBotTransfer(
+    int bot,
+    int player,
+    int slot,
+    VisualTransferMode mode)
+{
+    float now = GetGameTime();
+
+    if (!IsBotSurvivor(bot)
+        || !IsActivePlayerSurvivor(player)
+        || g_bVisibleTransferActive[bot]
+        || g_bVisibleTransferActive[player]
+        || g_fNextAction[bot] > now
+        || g_fNextAction[player] > now
+        || IsRespawnTransferBlocked(bot, now)
+        || IsRespawnTransferBlocked(player, now)
+        || IsAfkBotTransferBlocked(bot, now)
+        || !AreClientsWithinRange(bot, player, g_fAutoTransferRange)
+        || !HasClearTransferLineOfSight(bot, player))
+    {
+        return false;
+    }
+
+    int botWeapon = GetPlayerWeaponSlot(bot, slot);
+    if (!IsUsableWeaponEntity(botWeapon)
+        || IsWeaponTransferBlocked(player, botWeapon, now))
+    {
+        return false;
+    }
+
+    if (mode == VisualTransfer_Slot)
+    {
+        if (GetPlayerWeaponSlot(player, slot) != -1)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        int playerWeapon = GetPlayerWeaponSlot(player, slot);
+        if (!IsUsableWeaponEntity(playerWeapon)
+            || IsWeaponTransferBlocked(bot, playerWeapon, now))
+        {
+            return false;
+        }
+    }
+
+    g_bVisibleTransferActive[bot] = true;
+    g_bVisibleTransferActive[player] = true;
+
+    // Reserve both clients for the one-second look + one-second equip sequence.
+    float reservedUntil =
+        now
+        + g_fVisibleTransferLookDuration
+        + g_fVisibleTransferEquipDuration
+        + g_fActionCooldown;
+
+    g_fNextAction[bot] = reservedUntil;
+    g_fNextAction[player] = reservedUntil;
+
+    // First stage: look at the recipient for one full second before
+    // visibly equipping the item.
+    g_bVisibleTransferItemEquipped[bot] = false;
+    FaceClientTowardsClient(bot, player);
+
+    DataPack pack = new DataPack();
+    CreateDataTimer(
+        g_fVisibleTransferLookInterval,
+        Timer_VisibleTransferLook,
+        pack,
+        TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
+
+    pack.WriteCell(GetClientUserId(bot));
+    pack.WriteCell(GetClientUserId(player));
+    pack.WriteCell(slot);
+    pack.WriteCell(view_as<int>(mode));
+    pack.WriteCell(EntIndexToEntRef(botWeapon));
+    pack.WriteFloat(now);
+
+    return true;
+}
+
+public Action Timer_VisibleTransferLook(Handle timer, DataPack pack)
+{
+    pack.Reset();
+
+    int bot = GetClientOfUserId(pack.ReadCell());
+    int player = GetClientOfUserId(pack.ReadCell());
+    int slot = pack.ReadCell();
+    VisualTransferMode mode = view_as<VisualTransferMode>(pack.ReadCell());
+    int expectedWeapon = EntRefToEntIndex(pack.ReadCell());
+    float startedAt = pack.ReadFloat();
+
+    if (!CanContinueVisibleBotTransfer(
+        bot,
+        player,
+        slot,
+        mode,
+        expectedWeapon))
+    {
+        CancelVisibleBotTransfer(bot, player);
+        return Plugin_Stop;
+    }
+
+    float elapsed = GetGameTime() - startedAt;
+
+    // Keep the bot facing the receiver throughout both stages.
+    FaceClientTowardsClient(bot, player);
+
+    // Stage 1: look only for one full second.
+    if (elapsed < g_fVisibleTransferLookDuration)
+    {
+        return Plugin_Continue;
+    }
+
+    // Stage 2 begins: equip the item once, then keep it in hand for one
+    // full second while continuing to face the receiver.
+    if (!g_bVisibleTransferItemEquipped[bot])
+    {
+        SetEntPropEnt(bot, Prop_Send, "m_hActiveWeapon", expectedWeapon);
+        L4D2Direct_DoAnimationEvent(
+            bot,
+            view_as<int>(PLAYERANIMEVENT_CHANGE_SLOT));
+        g_bVisibleTransferItemEquipped[bot] = true;
+    }
+    else
+    {
+        SetEntPropEnt(bot, Prop_Send, "m_hActiveWeapon", expectedWeapon);
+    }
+
+    if (elapsed <
+        (g_fVisibleTransferLookDuration + g_fVisibleTransferEquipDuration))
+    {
+        return Plugin_Continue;
+    }
+
+    // After one second looking and one second visibly holding the item,
+    // say "Take this" and transfer immediately.
+    FakeClientCommand(bot, "vocalize PlayerAlertGiveItem");
+
+    ClearVisibleBotTransferState(bot, player);
+
+    bool transferred;
+    if (mode == VisualTransfer_Swap)
+    {
+        // Existing melee swap expects player first, bot second.
+        transferred = SwapSlots(player, bot, slot);
+    }
+    else
+    {
+        transferred = TransferSlot(bot, player, slot);
+    }
+
+    if (!transferred)
+    {
+        SetActionCooldown(bot);
+        SetActionCooldown(player);
+    }
+
+    return Plugin_Stop;
+}
+
+bool CanContinueVisibleBotTransfer(
+    int bot,
+    int player,
+    int slot,
+    VisualTransferMode mode,
+    int expectedWeapon)
+{
+    float now = GetGameTime();
+
+    if (!IsBotSurvivor(bot)
+        || !IsActivePlayerSurvivor(player)
+        || !g_bVisibleTransferActive[bot]
+        || !g_bVisibleTransferActive[player]
+        || IsRespawnTransferBlocked(bot, now)
+        || IsRespawnTransferBlocked(player, now)
+        || IsAfkBotTransferBlocked(bot, now)
+        || !AreClientsWithinRange(bot, player, g_fAutoTransferRange)
+        || !HasClearTransferLineOfSight(bot, player)
+        || !IsUsableWeaponEntity(expectedWeapon)
+        || GetPlayerWeaponSlot(bot, slot) != expectedWeapon
+        || IsWeaponTransferBlocked(player, expectedWeapon, now))
+    {
+        return false;
+    }
+
+    if (mode == VisualTransfer_Slot)
+    {
+        return GetPlayerWeaponSlot(player, slot) == -1;
+    }
+
+    int playerWeapon = GetPlayerWeaponSlot(player, slot);
+    return IsUsableWeaponEntity(playerWeapon)
+        && !IsWeaponTransferBlocked(bot, playerWeapon, now);
+}
+
+bool HasClearTransferLineOfSight(int bot, int player)
+{
+    if (!IsSurvivorClient(bot) || !IsSurvivorClient(player))
+    {
+        return false;
+    }
+
+    float botEyes[3];
+    float playerEyes[3];
+
+    GetClientEyePosition(bot, botEyes);
+    GetClientEyePosition(player, playerEyes);
+
+    Handle trace = TR_TraceRayFilterEx(
+        botEyes,
+        playerEyes,
+        MASK_VISIBLE,
+        RayType_EndPoint,
+        TraceFilter_IgnoreClients);
+
+    bool clear = !TR_DidHit(trace);
+    delete trace;
+
+    return clear;
+}
+
+public bool TraceFilter_IgnoreClients(
+    int entity,
+    int contentsMask,
+    any data)
+{
+    // Players themselves are not treated as visual obstructions. World
+    // geometry, doors and solid props still block the trace normally.
+    return entity < 1 || entity > MaxClients;
+}
+
+void ClearVisibleBotTransferState(int bot, int player)
+{
+    if (bot >= 1 && bot <= MaxClients)
+    {
+        g_bVisibleTransferActive[bot] = false;
+        g_bVisibleTransferItemEquipped[bot] = false;
+    }
+
+    if (player >= 1 && player <= MaxClients)
+    {
+        g_bVisibleTransferActive[player] = false;
+        g_bVisibleTransferItemEquipped[player] = false;
+    }
+}
+
+void CancelVisibleBotTransfer(int bot, int player)
+{
+    ClearVisibleBotTransferState(bot, player);
+
+    if (bot >= 1
+        && bot <= MaxClients
+        && IsClientInGame(bot))
+    {
+        SetActionCooldown(bot);
+    }
+
+    if (player >= 1
+        && player <= MaxClients
+        && IsClientInGame(player))
+    {
+        SetActionCooldown(player);
+    }
+}
+
+void FaceClientTowardsClient(int client, int target)
+{
+    if (!IsSurvivorClient(client)
+        || !IsSurvivorClient(target))
+    {
+        return;
+    }
+
+    // Use the recipient's actual server-side eye/head position as the target
+    // point, then rotate the bot with the same simple method used by
+    // l4d2_rbs_vocalize's bot-look behavior.
+    float eyePosition[3];
+    float targetPosition[3];
+    float direction[3];
+    float lookAngles[3];
+
+    GetClientEyePosition(client, eyePosition);
+    GetClientEyePosition(target, targetPosition);
+    MakeVectorFromPoints(eyePosition, targetPosition, direction);
+
+    if (GetVectorLength(direction) <= 1.0)
+    {
+        return;
+    }
+
+    GetVectorAngles(direction, lookAngles);
+    lookAngles[2] = 0.0;
+
+    // Rotate only. Do not force m_angRotation separately; the direct body-yaw
+    // writes can fight the survivor bot's normal animation/AI orientation.
+    // This intentionally mirrors the known-working vocalize implementation.
+    TeleportEntity(client, NULL_VECTOR, lookAngles, NULL_VECTOR);
+}
+
 
 bool TransferSlot(int giver, int receiver, int slot)
 {
@@ -1548,6 +1852,14 @@ int FindMapPickupForSlot(int wantedSlot, int receiver, float now)
             continue;
         }
 
+        // Backpack / slot 3 automatic pickup is medkit-only.
+        // Defibrillators and incendiary/explosive ammo packs are ignored.
+        if (wantedSlot == view_as<int>(L4DWeaponSlot_FirstAid)
+            && weaponId != L4D2WeaponId_FirstAidKit)
+        {
+            continue;
+        }
+
         if (!IsAvailableMapPickup(entity, classname) || IsEntityInStartingSaferoom(entity))
         {
             continue;
@@ -1596,7 +1908,7 @@ int GetHighestMapPickupPriorityForSlot(int slot)
 
     if (slot == view_as<int>(L4DWeaponSlot_FirstAid))
     {
-        return 4;
+        return 1;
     }
 
     return 0;
@@ -1643,79 +1955,7 @@ int GetThrowableSlotPriority(L4D2WeaponId weaponId)
 
 int GetFirstAidSlotPriority(L4D2WeaponId weaponId)
 {
-    switch (weaponId)
-    {
-        case L4D2WeaponId_FirstAidKit:
-        {
-            return 4;
-        }
-
-        case L4D2WeaponId_IncendiaryAmmo:
-        {
-            return 3;
-        }
-
-        case L4D2WeaponId_FragAmmo:
-        {
-            return 2;
-        }
-
-        case L4D2WeaponId_Defibrillator:
-        {
-            return 1;
-        }
-    }
-
-    return 0;
-}
-
-bool CanReplaceFirstAidWithMedkit(int weapon)
-{
-    if (!IsUsableWeaponEntity(weapon))
-    {
-        return false;
-    }
-
-    L4D2WeaponId weaponId = L4D2_GetWeaponId(weapon);
-    return weaponId == L4D2WeaponId_IncendiaryAmmo
-        || weaponId == L4D2WeaponId_FragAmmo
-        || weaponId == L4D2WeaponId_Defibrillator;
-}
-
-bool ReplaceFirstAidWithMapMedkit(int bot, int currentWeapon, int medkit)
-{
-    if (!IsUsableWeaponEntity(currentWeapon)
-        || !IsValidEntity(medkit)
-        || L4D2_GetWeaponId(medkit) != L4D2WeaponId_FirstAidKit)
-    {
-        return false;
-    }
-
-    if (!RemovePlayerItem(bot, currentWeapon))
-    {
-        return false;
-    }
-
-    if (!GiveMapPickupToBot(bot, medkit))
-    {
-        if (IsValidEntity(currentWeapon))
-        {
-            EquipPlayerWeapon(bot, currentWeapon);
-        }
-
-        return false;
-    }
-
-    // Keep the replaced slot-3 item in the world instead of deleting it.
-    if (IsValidEntity(currentWeapon))
-    {
-        float origin[3];
-        GetClientAbsOrigin(bot, origin);
-        origin[2] += 10.0;
-        TeleportEntity(currentWeapon, origin, NULL_VECTOR, NULL_VECTOR);
-    }
-
-    return true;
+    return weaponId == L4D2WeaponId_FirstAidKit ? 1 : 0;
 }
 
 bool GiveMapPickupToBot(int bot, int entity)
@@ -1736,6 +1976,19 @@ bool GiveMapPickupToBot(int bot, int entity)
 
     L4D2WeaponId weaponId = L4D2_GetWeaponId(entity);
     if (IsWeaponIdTransferBlocked(bot, weaponId, now))
+    {
+        return false;
+    }
+
+    int slot = GetSlotForWeaponId(weaponId);
+    if (slot < 0 || GetPlayerWeaponSlot(bot, slot) != -1)
+    {
+        return false;
+    }
+
+    // Slot 3/backpack is medkit-only even at the final pickup stage.
+    if (slot == view_as<int>(L4DWeaponSlot_FirstAid)
+        && weaponId != L4D2WeaponId_FirstAidKit)
     {
         return false;
     }

@@ -16,7 +16,7 @@
  * 10. Own the saferoom-exit membership roster and resolve all roster player data through l4d2_rbs_pdata.
  */
 
-// Version 1.33 - Ignore fake clients in disconnect handling so zombie bot churn is not written to the announce audit log.
+// Version 1.34 - Ignore fake clients in disconnect handling so zombie bot churn is not written to the announce audit log.
 // Version 1.32 - Fix connect/disconnect chat formatting after GeoIP fields were removed from player-facing messages.
 // Version 1.31 - Remove all GeoIP/location information from player-facing chat while keeping pdata and audit-log location data unchanged.
 // Version 1.30 - Show empty GeoIP fields instead of question marks, format connect/disconnect location fields with dashes, and display unavailable average ping as 0ms.
@@ -104,7 +104,8 @@ native float L4D_GetTempHealth(int client);
 #define PLAYER_LIST_SCOREBOARD_HOLD_TIME 1.0
 #define CONNECTION_ANNOUNCEMENT_DELAY 5.0
 #define PLAYER_LIST_SEPARATOR_LENGTH 78
-#define SOUND_CHAT_MESSAGE "UI/beepclear.wav"
+#define SOUND_CHAT_MESSAGE_DOWNLOAD "sound/rbs/rbs-msn-message.mp3"
+#define SOUND_CHAT_MESSAGE_PLAY "rbs/rbs-msn-message.mp3"
 #define DELAYED_DAMAGE_ATTRIBUTION_DURATION 10.0
 #define THROW_DETONATION_MEMORY 2.0
 #define BOOMER_EVENT_MEMORY 0.40
@@ -400,7 +401,7 @@ public void OnPluginStart()
 
     // Stock L4D2 sound used as a notification whenever a human sends a
     // visible public or team-chat message.
-    PrecacheSound(SOUND_CHAT_MESSAGE, true);
+    AddFileToDownloadsTable(SOUND_CHAT_MESSAGE_DOWNLOAD);
 
     HookEventEx("round_start", Event_RuntimeReset, EventHookMode_PostNoCopy);
     HookEventEx("round_end", Event_RuntimeReset, EventHookMode_PostNoCopy);
@@ -488,7 +489,7 @@ public void OnMapStart()
 {
     g_iModelGasCan = PrecacheModel(MODEL_GASCAN, true);
     g_iModelPropane = PrecacheModel(MODEL_PROPANE_TANK, true);
-    PrecacheSound(SOUND_CHAT_MESSAGE, true);
+    AddFileToDownloadsTable(SOUND_CHAT_MESSAGE_DOWNLOAD);
 
     bool continuingCampaign = g_bContinueCampaignOnNextMap && !g_bCampaignEnding;
     if (!continuingCampaign)
@@ -1848,20 +1849,10 @@ void PlayChatMessageSoundToClient(int client)
         return;
     }
 
-    EmitSoundToClient(
+    ClientCommand(
         client,
-        SOUND_CHAT_MESSAGE,
-        SOUND_FROM_PLAYER,
-        SNDCHAN_STATIC,
-        SNDLEVEL_NORMAL,
-        SND_NOFLAGS,
-        SNDVOL_NORMAL,
-        SNDPITCH_NORMAL,
-        -1,
-        NULL_VECTOR,
-        NULL_VECTOR,
-        true,
-        0.0
+        "play \"%s\"",
+        SOUND_CHAT_MESSAGE_PLAY
     );
 }
 

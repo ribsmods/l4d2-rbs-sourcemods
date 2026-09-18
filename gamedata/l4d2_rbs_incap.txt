@@ -32,6 +32,27 @@
                 "linux" "@_ZN9CDirector19CheckForDeadPlayersEv"
                 "windows" "\x55\x8B\xEC\x83\xEC\x2A\x57\x8B\xF9\x8B\x87\x2A\x2A\x2A\x2A\x80\xB8\x2A\x2A\x2A\x2A\x00\x74"
             }
+
+            "CTerrorPlayer::OnPummelEnded"
+            {
+                "library" "server"
+                "windows" "\x55\x8B\xEC\x8B\x15\x2A\x2A\x2A\x2A\x53\x56\x8B\xF1\x8B"
+                "linux" "@_ZN13CTerrorPlayer13OnPummelEndedEbPS_"
+            }
+
+            "CTerrorPlayer::OnPounceEnd"
+            {
+                "library" "server"
+                "windows" "\x55\x8B\xEC\x51\x53\x8B\xD9\x80\xBB"
+                "linux" "@_ZN13CTerrorPlayer13OnPounceEndedEv"
+            }
+
+            "CTerrorPlayer::OnRevived"
+            {
+                "library" "server"
+                "windows" "\x2A\x2A\x2A\x2A\x2A\x2A\x53\x56\x8B\xF1\x8B\x06\x8B\x90\x2A\x2A\x2A\x2A\x57\xff\xd2\x84\xc0\x0f\x84\x2A\x2A\x2A\x2A\x8B\xCE"
+                "linux" "@_ZN13CTerrorPlayer9OnRevivedEv"
+            }
         }
     }
 }

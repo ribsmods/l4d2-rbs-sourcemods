@@ -1091,6 +1091,8 @@ bool ManualExchange(int giver, int receiver)
 
     if (transferred && !IsFakeClient(giver))
     {
+        VocalizeGiveItem(giver);
+
         // Moving the item away manually is not consumption. Retire any older
         // returnable exchange tied to this player's same inventory slot.
         ClearBotManualHoldsForOwnerSlot(GetClientUserId(giver), slot);
@@ -2830,3 +2832,18 @@ void GetMeleeScriptName(int entity, char[] meleeScript, int maxLength)
     else if (StrContains(model, "pitchfork", false) != -1) strcopy(meleeScript, maxLength, "pitchfork");
     else if (StrContains(model, "shovel", false) != -1) strcopy(meleeScript, maxLength, "shovel");
 }
+
+
+void VocalizeGiveItem(int client)
+{
+    if (client < 1
+        || client > MaxClients
+        || !IsClientInGame(client)
+        || !IsPlayerAlive(client))
+    {
+        return;
+    }
+
+    FakeClientCommand(client, "vocalize PlayerAlertGiveItem");
+}
+

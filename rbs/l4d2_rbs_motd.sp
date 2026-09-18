@@ -24,11 +24,11 @@
 // Version 1.19 - Deduplicate repeated direct-Boomer vomit callbacks so one spray opens the MOTD and plays the cat laugh only once.
 // Version 1.18 - Make every automatic MOTD trigger play the cat laugh, keep only Charger carry, and ignore Boomer explosion bile.
 // Version 1.17 - Trigger the MOTD and cat laugh when a Survivor is covered in Boomer bile via Left 4 DHooks.
-// Version 1.16 - Keep the cat laugh FastDL-only, force it into the downloadables table, and play it client-side.
+// Version 1.20 - Remove plugin-controlled FastDL cvar configuration; FastDL is managed by server config.
 // Version 1.15 - Download the cat laugh from FastDL only and play the downloaded MP3 client-side.
 // Version 1.14 - Move the custom cat laugh into the dedicated sound/rbs/ namespace.
 // Version 1.13 - Add localized in-chat sound debug messages to !motdtest.
-// Version 1.12 - Configure the shared RBS FastDL URL and allow client downloads from the plugin.
+// Version 1.20 - FastDL configuration moved entirely to server/Sourcemod config.
 // Version 1.11 - Add client-side cat-laugh download/playback for Special Infected victims and !motdtest.
 // Version 1.10 - Move the saferoom membership roster to l4d2_rbs_announce and keep MOTD display-only.
 // Version 1.09 - Remove all shared player-data ownership and depend exclusively on l4d2_rbs_pdata.
@@ -59,7 +59,6 @@
 
 #define RBS_MOTD_LOG_FILE "logs/l4d2_rbs_motd.log"
 #define GROUP_URL "https://steamcommunity.com/groups/ribserver"
-#define FASTDL_URL "http://rbs.dpdns.org/l4d2"
 #define CAT_SOUND_DOWNLOAD "sound/rbs/rbs-cat-laugh.mp3"
 #define CAT_SOUND_PLAY "rbs/rbs-cat-laugh.mp3"
 
@@ -143,8 +142,6 @@ public void OnPluginStart()
 
     BuildPath(Path_SM, g_sRbsMotdLogPath, sizeof(g_sRbsMotdLogPath), RBS_MOTD_LOG_FILE);
 
-    ConfigureFastDl();
-
     HookEvent("round_start", Event_RoundStart, EventHookMode_PostNoCopy);
     HookEvent("player_left_start_area", Event_PlayerLeftStartArea, EventHookMode_PostNoCopy);
     HookEvent("door_open", Event_DoorOpen, EventHookMode_Post);
@@ -168,8 +165,6 @@ public void OnPluginStart()
 
 public void OnConfigsExecuted()
 {
-    // Re-apply after server.cfg and other configuration files have run.
-    ConfigureFastDl();
 }
 
 public void OnPluginEnd()
@@ -183,31 +178,6 @@ public void OnPluginEnd()
 
 }
 
-void ConfigureFastDl()
-{
-    ConVar downloadUrl = FindConVar("sv_downloadurl");
-    if (downloadUrl == null)
-    {
-        RbsMotdLog("SOUND", "Could not find sv_downloadurl; FastDL was not configured.");
-    }
-    else
-    {
-        downloadUrl.SetString(FASTDL_URL);
-    }
-
-    ConVar allowDownload = FindConVar("sv_allowdownload");
-    if (allowDownload == null)
-    {
-        RbsMotdLog("SOUND", "Could not find sv_allowdownload; client downloads were not enabled.");
-    }
-    else
-    {
-        allowDownload.SetBool(true);
-    }
-
-    RbsMotdLog("SOUND", "FastDL configured: sv_downloadurl=\"%s\" sv_allowdownload=1.", FASTDL_URL);
-}
-
 public void OnMapStart()
 {
     ResetSaferoomRoundState();
@@ -219,14 +189,13 @@ public void OnMapStart()
 
     // FastDL-only file: intentionally do NOT check FileExists() and do NOT precache it.
     // AddFileToDownloadsTable() places the relative path in the Source downloadables
-    // string table. The client then fetches it from sv_downloadurl. Playback is done
+    // string table. The client then fetches it from FastDL URL. Playback is done
     // client-side with the "play" command, so the game server does not need the MP3.
     AddFileToDownloadsTable(CAT_SOUND_DOWNLOAD);
     RbsMotdLog(
         "SOUND",
-        "Registered FastDL-only client download path \"%s\" (base=\"%s\").",
-        CAT_SOUND_DOWNLOAD,
-        FASTDL_URL
+        "Registered client download path \"%s\".",
+        CAT_SOUND_DOWNLOAD
     );
 }
 

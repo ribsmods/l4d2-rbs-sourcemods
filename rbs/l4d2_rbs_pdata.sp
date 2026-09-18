@@ -48,8 +48,10 @@
  * 42. At each minute checkpoint, queue the buffered chat snapshot only after all eligible player IP/membership/ping/retention queries have been queued on the same transaction and connection.
  * 43. Remove only the chat rows included in a successful minute transaction; on connection/transaction failure keep them buffered for the next natural minute checkpoint.
  * 44. Before minute eligibility is evaluated, any in-game human with missing/stale runtime identity or unresolved membership gets a self-heal attempt; persistence must not depend on OnMapStart or a connect callback having populated runtime state.
+ * 45. Any non-empty human say or say_team message containing "groupcheck" anywhere, case-insensitively, triggers the runtime membership report; native !groupcheck and /groupcheck chat commands must not be invoked twice.
  */
 
+// Version 1.29 - Trigger groupcheck from any human chat message containing "groupcheck" while avoiding duplicate handling of native !groupcheck and /groupcheck chat commands.
 // Version 1.28 - Remove OnMapStart bootstrap dependency and make the natural minute checkpoint self-heal missing/stale runtime player state before persistence eligibility.
 // Version 1.27 - Buffer say/say_team in memory and flush chat after ping persistence in the existing minute transaction; retain buffered rows on failure.
 // Version 1.26 - Add rbs_pdata_chat and persist every human say/say_team message with Steam2 ID, name, hostname room and timestamp.
@@ -86,7 +88,7 @@
 #include <SteamWorks>
 #include <multicolors>
 
-#define PLUGIN_VERSION "1.28"
+#define PLUGIN_VERSION "1.29"
 #define MEMBERSHIP_DATABASE_CONFIG "gamesdb"
 #define MEMBERSHIP_DATABASE_TABLE "steam_users"
 #define PLAYER_IP_DATABASE_TABLE "rbs_pdata_ips"
@@ -318,6 +320,12 @@ public Action Command_LogChatToDatabase(int client, const char[] command, int ar
         return Plugin_Continue;
     }
 
+    if (StrContains(message, "groupcheck", false) != -1
+        && !IsNativeGroupCheckChatTrigger(message))
+    {
+        Command_GroupCheck(client, 0);
+    }
+
     char steamId[32];
     if (!GetClientTrackingSteam2Id(client, steamId, sizeof(steamId)))
     {
@@ -349,6 +357,30 @@ public Action Command_LogChatToDatabase(int client, const char[] command, int ar
     g_hChatBuffer.Push(chat);
 
     return Plugin_Continue;
+}
+
+bool IsNativeGroupCheckChatTrigger(const char[] message)
+{
+    int prefixLength = 0;
+
+    if (message[0] == '!' || message[0] == '/')
+    {
+        prefixLength = 1;
+    }
+    else
+    {
+        return false;
+    }
+
+    if (StrContains(message[prefixLength], "groupcheck", false) != 0)
+    {
+        return false;
+    }
+
+    int commandEnd = prefixLength + 10;
+    return message[commandEnd] == '\0'
+        || message[commandEnd] == ' '
+        || message[commandEnd] == '\t';
 }
 
 void GetCurrentChatRoomName(char[] roomName, int maxlen)

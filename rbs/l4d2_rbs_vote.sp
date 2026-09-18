@@ -14,19 +14,17 @@
  * 8. Use the established RBS chat colors: {teamcolor} for connected player names, \x05 for green, \x04 for yellow and \x01 for default.
  * 9. Use l4d2_rbs_pdata as the source for membership, rank and points.
  * 10. Remove the native vote creation cooldown while the plugin is loaded and restore its original value when unloaded.
- * 11. Inactive/AFK players may never call native votes, regardless of membership.
- * 12. When no confirmed group member is connected, any active player may call native votes.
- * 13. When at least one group member is connected, active non-members may not call native votes.
- * 14. While any group member is connected, only the highest-ranked active member may call a native vote.
+ * 11. Inactive/AFK players may never call native or RBS SourceMod votes, regardless of membership.
+ * 12. When no confirmed group member is connected, any active player may call native or RBS SourceMod votes.
+ * 13. When at least one group member is connected, active non-members may not call native or RBS SourceMod votes.
+ * 14. While any group member is connected, only the highest-ranked active member may call native or RBS SourceMod votes.
  * 15. Resolve equal ranks by higher points, then lower client index.
  * 16. Treat an unavailable rank as ineligible to control votes.
  * 17. Never interfere with yes/no vote casting; restrict only the callvote command.
  * 18. Log every blocked vote with caller, target and present-member context.
- * 19. Trusted RBS plugins may request native votes only through the exported RBSVote_CallVote/RBSVote_CallKickVote natives.
- * 20. Authorize an internal vote only for the exact generated callvote dispatch, revalidate it at execution time and log the request source.
  */
 
-// Version 1.04 - Add trusted native vote requests with exact one-shot callvote authorization and a kick-vote helper.
+// Version 1.04 - Integrate RBS-controlled SourceMod votes for tickrate, lobby return and direct map changes.
 // Version 1.03 - Keep vote control active while any member is present and require the highest-ranked active member.
 // Version 1.02 - Add separate no-member, inactive-member-only and active-member vote-calling rules.
 // Version 1.01 - Activate vote control only while at least one confirmed group member is active.
@@ -37,9 +35,14 @@
 #include <l4d2_rbs_pdata>
 #include <multicolors>
 
-#define PLUGIN_VERSION "1.04"
+#define PLUGIN_VERSION "1.05"
 #define BUZZER_SOUND "buttons/button10.wav"
 #define RBS_VOTE_LOG_FILE "logs/l4d2_rbs_vote.log"
+#define RBS_CUSTOM_VOTE_DURATION 20
+#define RBS_VOTE_ACTION_DELAY 1.0
+#define RBS_TICKRATE_RELOAD_DELAY 2.0
+#define RBS_TICKRATE_MIN 30
+#define RBS_TICKRATE_MAX 100
 
 #define RBS_VOTE_LANG_EN 0
 #define RBS_VOTE_LANG_ES 1
@@ -60,60 +63,18 @@ ConVar g_hVoteCreationTimer = null;
 int g_iOriginalVoteCreationTimer;
 char g_sRbsVoteLogPath[PLATFORM_MAX_PATH];
 
-bool g_bInternalVoteDispatch[MAXPLAYERS + 1];
-char g_sInternalVoteIssue[MAXPLAYERS + 1][64];
-char g_sInternalVoteArgument[MAXPLAYERS + 1][128];
-
-public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errMax)
+enum RbsCustomVoteType
 {
-    RegPluginLibrary("l4d2_rbs_vote");
-    CreateNative("RBSVote_CallVote", Native_RBSVote_CallVote);
-    CreateNative("RBSVote_CallKickVote", Native_RBSVote_CallKickVote);
-    return APLRes_Success;
-}
+    RbsCustomVote_None = 0,
+    RbsCustomVote_Tickrate,
+    RbsCustomVote_Lobby,
+    RbsCustomVote_Map
+};
 
-public any Native_RBSVote_CallVote(Handle plugin, int numParams)
-{
-    int initiator = GetNativeCell(1);
+RbsCustomVoteType g_eCustomVoteType = RbsCustomVote_None;
+int g_iPendingTickrate;
+char g_sPendingMap[PLATFORM_MAX_PATH];
 
-    char issue[64];
-    char voteArgument[128];
-    char requester[PLATFORM_MAX_PATH];
-
-    GetNativeString(2, issue, sizeof(issue));
-    GetNativeString(3, voteArgument, sizeof(voteArgument));
-    GetPluginFilename(plugin, requester, sizeof(requester));
-
-    TrimString(issue);
-    TrimString(voteArgument);
-
-    return QueueInternalVoteRequest(initiator, issue, voteArgument, requester);
-}
-
-public any Native_RBSVote_CallKickVote(Handle plugin, int numParams)
-{
-    int initiator = GetNativeCell(1);
-    int target = GetNativeCell(2);
-
-    char requester[PLATFORM_MAX_PATH];
-    GetPluginFilename(plugin, requester, sizeof(requester));
-
-    if (!IsValidHumanClient(target) || target == initiator)
-    {
-        RbsVoteLog(
-            "Rejected internal kick vote request: requester_plugin=\"%s\" initiator_client=%d target_client=%d reason=\"invalid_target\".",
-            requester,
-            initiator,
-            target
-        );
-        return false;
-    }
-
-    char voteArgument[16];
-    IntToString(GetClientUserId(target), voteArgument, sizeof(voteArgument));
-
-    return QueueInternalVoteRequest(initiator, "Kick", voteArgument, requester);
-}
 
 public void OnPluginStart()
 {
@@ -139,10 +100,13 @@ public void OnPluginStart()
     RbsVoteLog("Plugin loaded: version=\"%s\" dedicated_vote_log=\"%s\".", PLUGIN_VERSION, RBS_VOTE_LOG_FILE);
 
     AddCommandListener(Command_CallVote, "callvote");
+    RegisterRbsVoteCommands();
 }
 
 public void OnPluginEnd()
 {
+    ResetCustomVoteState();
+
     if (g_hVoteCreationTimer != null)
     {
         g_hVoteCreationTimer.RemoveChangeHook(ConVarChanged_VoteCreationTimer);
@@ -157,6 +121,7 @@ public void OnConfigsExecuted()
 
 public void OnMapStart()
 {
+    ResetCustomVoteState();
     RemoveNativeVoteCooldown();
     PrecacheSound(BUZZER_SOUND, true);
 }
@@ -199,17 +164,235 @@ public Action Command_CallVote(int client, const char[] command, int argc)
         TrimString(voteArgument);
     }
 
-    // Trusted RBS natives authorize only the exact callvote generated by this plugin.
-    // The engine still decides whether the vote itself can actually start.
-    if (IsMatchingInternalVoteDispatch(client, issue, voteArgument))
+    if (!CanClientStartRbsVote(client, issue, voteArgument, true))
     {
-        RbsVoteLog(
-            "Allowed internal vote dispatch: caller=\"%L\" issue=\"%s\" argument=\"%s\".",
-            client,
-            issue,
-            voteArgument
-        );
+        return Plugin_Handled;
+    }
+
+    return Plugin_Continue;
+}
+
+void RegisterRbsVoteCommands()
+{
+    /*
+     * Hook an existing command when another plugin already owns the name;
+     * otherwise create it. This lets l4d2_rbs_vote replace the standalone
+     * tickrate/lobby command behavior without requiring load-order tricks.
+     */
+    if (CommandExists("sm_tickrate"))
+    {
+        AddCommandListener(Command_TickrateVoteListener, "sm_tickrate");
+    }
+    else
+    {
+        RegConsoleCmd("sm_tickrate", Command_TickrateVote, "Start an RBS vote to change server tickrate.");
+    RegConsoleCmd("sm_tick", Command_TickrateVote);
+    }
+
+    if (CommandExists("sm_lobby"))
+    {
+        AddCommandListener(Command_LobbyVoteListener, "sm_lobby");
+    }
+    else
+    {
+        RegConsoleCmd("sm_lobby", Command_LobbyVote, "Start an RBS vote to return players to the lobby.");
+    }
+
+    /*
+     * sm_map normally belongs to SourceMod's basecommands plugin. If it already
+     * exists, intercept it before the normal admin map command executes. If it
+     * does not exist, create it ourselves.
+     */
+    if (CommandExists("sm_map"))
+    {
+        AddCommandListener(Command_MapVoteListener, "sm_map");
+    }
+    else
+    {
+        RegConsoleCmd("sm_map", Command_MapVote, "Start an RBS vote to change directly to a map.");
+    }
+}
+
+public Action Command_TickrateVoteListener(int client, const char[] command, int argc)
+{
+    if (!StrEqual(command, "sm_tickrate", false))
+    {
         return Plugin_Continue;
+    }
+
+    if (client == 0)
+    {
+        return Plugin_Continue;
+    }
+
+    return Command_TickrateVote(client, argc);
+}
+
+public Action Command_LobbyVoteListener(int client, const char[] command, int argc)
+{
+    if (!StrEqual(command, "sm_lobby", false))
+    {
+        return Plugin_Continue;
+    }
+
+    if (client == 0)
+    {
+        return Plugin_Continue;
+    }
+
+    return Command_LobbyVote(client, argc);
+}
+
+public Action Command_MapVoteListener(int client, const char[] command, int argc)
+{
+    if (!StrEqual(command, "sm_map", false))
+    {
+        return Plugin_Continue;
+    }
+
+    if (client == 0)
+    {
+        // Keep server-console sm_map behavior available to basecommands.
+        return Plugin_Continue;
+    }
+
+    return HandleMapVoteCommand(client, argc);
+}
+
+public Action Command_MapVote(int client, int argc)
+{
+    if (client == 0)
+    {
+        return Plugin_Continue;
+    }
+
+    return HandleMapVoteCommand(client, argc);
+}
+
+public Action Command_LobbyVote(int client, int argc)
+{
+    if (!IsValidHumanClient(client))
+    {
+        return Plugin_Handled;
+    }
+
+    if (argc != 0)
+    {
+        PrintLocalizedCommandUsage(client, RbsCustomVote_Lobby);
+        return Plugin_Handled;
+    }
+
+    if (!CanBeginCustomVote(client, "ReturnToLobby", ""))
+    {
+        return Plugin_Handled;
+    }
+
+    StartCustomVote(client, RbsCustomVote_Lobby);
+    return Plugin_Handled;
+}
+
+public Action Command_TickrateVote(int client, int argc)
+{
+    if (!IsValidHumanClient(client))
+    {
+        return Plugin_Handled;
+    }
+
+    if (argc != 1)
+    {
+        PrintLocalizedCommandUsage(client, RbsCustomVote_Tickrate);
+        return Plugin_Handled;
+    }
+
+    if (GetCommandFlags("sv_tickrate") == INVALID_FCVAR_FLAGS)
+    {
+        PrintLocalizedTickrateUnavailable(client);
+        return Plugin_Handled;
+    }
+
+    char argument[16];
+    GetCmdArg(1, argument, sizeof(argument));
+    TrimString(argument);
+
+    int requestedTickrate;
+    int consumed = StringToIntEx(argument, requestedTickrate);
+
+    if (consumed == 0
+        || consumed != strlen(argument)
+        || requestedTickrate < RBS_TICKRATE_MIN
+        || requestedTickrate > RBS_TICKRATE_MAX)
+    {
+        PrintLocalizedTickrateRange(client);
+        return Plugin_Handled;
+    }
+
+    char voteArgument[16];
+    IntToString(requestedTickrate, voteArgument, sizeof(voteArgument));
+
+    if (!CanBeginCustomVote(client, "Tickrate", voteArgument))
+    {
+        return Plugin_Handled;
+    }
+
+    g_iPendingTickrate = requestedTickrate;
+    StartCustomVote(client, RbsCustomVote_Tickrate);
+    return Plugin_Handled;
+}
+
+Action HandleMapVoteCommand(int client, int argc)
+{
+    if (!IsValidHumanClient(client))
+    {
+        return Plugin_Handled;
+    }
+
+    if (argc != 1)
+    {
+        PrintLocalizedCommandUsage(client, RbsCustomVote_Map);
+        return Plugin_Handled;
+    }
+
+    char mapName[PLATFORM_MAX_PATH];
+    GetCmdArg(1, mapName, sizeof(mapName));
+    StripQuotes(mapName);
+    TrimString(mapName);
+
+    if (mapName[0] == '\0')
+    {
+        PrintLocalizedCommandUsage(client, RbsCustomVote_Map);
+        return Plugin_Handled;
+    }
+
+    /*
+     * Intentionally do not call IsMapValid()/FindMap(). The requested map name
+     * is passed directly to ForceChangeLevel() if the vote succeeds.
+     */
+    if (!CanBeginCustomVote(client, "ChangeMap", mapName))
+    {
+        return Plugin_Handled;
+    }
+
+    strcopy(g_sPendingMap, sizeof(g_sPendingMap), mapName);
+    StartCustomVote(client, RbsCustomVote_Map);
+    return Plugin_Handled;
+}
+
+bool CanBeginCustomVote(int client, const char[] issue, const char[] voteArgument)
+{
+    if (IsAnyRbsOrNativeVoteInProgress())
+    {
+        PrintLocalizedVoteInProgress(client);
+        return false;
+    }
+
+    return CanClientStartRbsVote(client, issue, voteArgument, true);
+}
+
+bool CanClientStartRbsVote(int client, const char[] issue, const char[] voteArgument, bool announceAllowed)
+{
+    if (!IsValidHumanClient(client))
+    {
+        return false;
     }
 
     // AFK/inactive players may never call votes, even when no member is connected.
@@ -218,13 +401,13 @@ public Action Command_CallVote(int client, const char[] command, int argc)
         AnnounceBlockedIdleCaller(client, issue, voteArgument);
         PlayBuzzer();
         LogBlockedVoteDetails(client, 0, issue, voteArgument, VoteBlock_IdleCaller);
-        return Plugin_Handled;
+        return false;
     }
 
     // With no connected member, any active player may call votes normally.
     if (!IsAnyGroupMemberPresent())
     {
-        return Plugin_Continue;
+        return true;
     }
 
     // Once any member is present, active non-members cannot call votes.
@@ -233,7 +416,7 @@ public Action Command_CallVote(int client, const char[] command, int argc)
         AnnounceBlockedNonMember(client, issue, voteArgument);
         PlayBuzzer();
         LogBlockedVoteDetails(client, 0, issue, voteArgument, VoteBlock_NonMember);
-        return Plugin_Handled;
+        return false;
     }
 
     int callerRank = RBSPData_GetRank(client);
@@ -243,7 +426,7 @@ public Action Command_CallVote(int client, const char[] command, int argc)
         AnnounceRankUnavailable(client, issue, voteArgument);
         PlayBuzzer();
         LogBlockedVoteDetails(client, 0, issue, voteArgument, VoteBlock_RankUnavailable);
-        return Plugin_Handled;
+        return false;
     }
 
     // AFK members remain present for control purposes, but only active members
@@ -255,7 +438,7 @@ public Action Command_CallVote(int client, const char[] command, int argc)
         AnnounceNoRankedLeader(client, issue, voteArgument);
         PlayBuzzer();
         LogBlockedVoteDetails(client, 0, issue, voteArgument, VoteBlock_NoRankedLeader);
-        return Plugin_Handled;
+        return false;
     }
 
     if (leader != client)
@@ -263,230 +446,305 @@ public Action Command_CallVote(int client, const char[] command, int argc)
         AnnounceBlockedByHigherRank(client, leader, issue, voteArgument);
         PlayBuzzer();
         LogBlockedVoteDetails(client, leader, issue, voteArgument, VoteBlock_HigherRank);
-        return Plugin_Handled;
-    }
-
-    AnnounceAllowedVote(client, issue);
-    return Plugin_Continue;
-}
-
-bool QueueInternalVoteRequest(int initiator, const char[] issue, const char[] voteArgument, const char[] requester)
-{
-    if (!IsValidHumanClient(initiator))
-    {
-        RbsVoteLog(
-            "Rejected internal vote request: requester_plugin=\"%s\" initiator_client=%d issue=\"%s\" argument=\"%s\" reason=\"invalid_initiator\".",
-            requester,
-            initiator,
-            issue,
-            voteArgument
-        );
         return false;
     }
 
-    if (!IsSafeInternalVoteIssue(issue) || !IsSafeInternalVoteArgument(voteArgument))
+    if (announceAllowed)
     {
-        RbsVoteLog(
-            "Rejected internal vote request: requester_plugin=\"%s\" initiator=\"%L\" issue=\"%s\" argument=\"%s\" reason=\"unsafe_vote_text\".",
-            requester,
-            initiator,
-            issue,
-            voteArgument
-        );
-        return false;
+        AnnounceAllowedVote(client, issue);
     }
-
-    char normalizedArgument[128];
-    strcopy(normalizedArgument, sizeof(normalizedArgument), voteArgument);
-
-    if (StrEqual(issue, "Kick", false))
-    {
-        int target = ResolveKickVoteTarget(voteArgument);
-
-        if (!IsValidHumanClient(target) || target == initiator)
-        {
-            RbsVoteLog(
-                "Rejected internal kick vote request: requester_plugin=\"%s\" initiator=\"%L\" issue=\"%s\" argument=\"%s\" reason=\"invalid_or_self_target\".",
-                requester,
-                initiator,
-                issue,
-                voteArgument
-            );
-            return false;
-        }
-
-        // Native L4D2 kick votes expect a user ID. Normalize callers that passed
-        // a client index so the engine always receives the correct identifier.
-        IntToString(GetClientUserId(target), normalizedArgument, sizeof(normalizedArgument));
-    }
-
-    DataPack pack = new DataPack();
-    pack.WriteCell(GetClientUserId(initiator));
-    pack.WriteString(issue);
-    pack.WriteString(normalizedArgument);
-    pack.WriteString(requester);
-
-    RequestFrame(Frame_ExecuteInternalVote, pack);
-
-    RbsVoteLog(
-        "Queued internal vote request: requester_plugin=\"%s\" initiator=\"%L\" issue=\"%s\" argument=\"%s\".",
-        requester,
-        initiator,
-        issue,
-        normalizedArgument
-    );
 
     return true;
 }
 
-public void Frame_ExecuteInternalVote(any data)
+bool IsAnyRbsOrNativeVoteInProgress()
 {
-    DataPack pack = view_as<DataPack>(data);
-    pack.Reset();
-
-    int initiatorUserId = pack.ReadCell();
-
-    char issue[64];
-    char voteArgument[128];
-    char requester[PLATFORM_MAX_PATH];
-
-    pack.ReadString(issue, sizeof(issue));
-    pack.ReadString(voteArgument, sizeof(voteArgument));
-    pack.ReadString(requester, sizeof(requester));
-    delete pack;
-
-    int initiator = GetClientOfUserId(initiatorUserId);
-
-    if (!IsValidHumanClient(initiator))
+    if (g_eCustomVoteType != RbsCustomVote_None || IsVoteInProgress())
     {
-        RbsVoteLog(
-            "Cancelled internal vote request at dispatch: requester_plugin=\"%s\" initiator_userid=%d issue=\"%s\" argument=\"%s\" reason=\"initiator_unavailable\".",
-            requester,
-            initiatorUserId,
-            issue,
-            voteArgument
-        );
-        return;
+        return true;
     }
 
-    if (!IsSafeInternalVoteIssue(issue) || !IsSafeInternalVoteArgument(voteArgument))
+    int voteController = FindEntityByClassname(-1, "vote_controller");
+
+    if (voteController > MaxClients
+        && IsValidEntity(voteController)
+        && HasEntProp(voteController, Prop_Send, "m_activeIssueIndex"))
     {
-        RbsVoteLog(
-            "Cancelled internal vote request at dispatch: requester_plugin=\"%s\" initiator=\"%L\" issue=\"%s\" argument=\"%s\" reason=\"unsafe_vote_text\".",
-            requester,
-            initiator,
-            issue,
-            voteArgument
-        );
-        return;
+        return GetEntProp(voteController, Prop_Send, "m_activeIssueIndex") != -1;
     }
 
-    if (StrEqual(issue, "Kick", false))
-    {
-        int target = ResolveKickVoteTarget(voteArgument);
+    return false;
+}
 
-        if (!IsValidHumanClient(target) || target == initiator)
+void StartCustomVote(int client, RbsCustomVoteType type)
+{
+    int voters[MAXPLAYERS + 1];
+    int voterCount;
+
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (!IsValidHumanClient(i))
         {
-            RbsVoteLog(
-                "Cancelled internal kick vote request at dispatch: requester_plugin=\"%s\" initiator=\"%L\" argument=\"%s\" reason=\"target_unavailable_or_self\".",
-                requester,
-                initiator,
-                voteArgument
+            continue;
+        }
+
+        voters[voterCount++] = i;
+    }
+
+    if (voterCount == 0)
+    {
+        PrintLocalizedNoVoters(client);
+        ResetCustomVoteState();
+        return;
+    }
+
+    Menu vote = new Menu(CustomVoteMenuHandler, MENU_ACTIONS_ALL);
+    vote.VoteResultCallback = CustomVoteResultHandler;
+
+    switch (type)
+    {
+        case RbsCustomVote_Tickrate:
+        {
+            vote.SetTitle(
+                "Tickrate: %d? / ¿Tickrate %d? / Tickrate %d?",
+                g_iPendingTickrate,
+                g_iPendingTickrate,
+                g_iPendingTickrate
             );
+        }
+        case RbsCustomVote_Lobby:
+        {
+            vote.SetTitle("Return to lobby? / ¿Volver al lobby? / Voltar ao lobby?");
+        }
+        case RbsCustomVote_Map:
+        {
+            vote.SetTitle("Map / Mapa: %s?", g_sPendingMap);
+        }
+        default:
+        {
+            delete vote;
+            ResetCustomVoteState();
             return;
         }
     }
 
-    SetInternalVoteDispatch(initiator, issue, voteArgument);
+    vote.AddItem("yes", "Yes / Sí / Sim");
+    vote.AddItem("no", "No / No / Não");
+    vote.ExitButton = false;
 
-    if (voteArgument[0] == '\0')
+    g_eCustomVoteType = type;
+
+    if (!vote.DisplayVote(voters, voterCount, RBS_CUSTOM_VOTE_DURATION, VOTEFLAG_NO_REVOTES))
     {
-        FakeClientCommand(initiator, "callvote %s", issue);
-    }
-    else
-    {
-        FakeClientCommand(initiator, "callvote %s \"%s\"", issue, voteArgument);
-    }
-
-    ClearInternalVoteDispatch(initiator);
-
-    RbsVoteLog(
-        "Dispatched internal vote request: requester_plugin=\"%s\" initiator=\"%L\" issue=\"%s\" argument=\"%s\".",
-        requester,
-        initiator,
-        issue,
-        voteArgument
-    );
-}
-
-void SetInternalVoteDispatch(int client, const char[] issue, const char[] voteArgument)
-{
-    g_bInternalVoteDispatch[client] = true;
-    strcopy(g_sInternalVoteIssue[client], sizeof(g_sInternalVoteIssue[]), issue);
-    strcopy(g_sInternalVoteArgument[client], sizeof(g_sInternalVoteArgument[]), voteArgument);
-}
-
-void ClearInternalVoteDispatch(int client)
-{
-    if (client < 1 || client > MaxClients)
-    {
+        delete vote;
+        ResetCustomVoteState();
+        PrintLocalizedVoteStartFailed(client);
         return;
     }
 
-    g_bInternalVoteDispatch[client] = false;
-    g_sInternalVoteIssue[client][0] = '\0';
-    g_sInternalVoteArgument[client][0] = '\0';
+    AnnounceCustomVoteStarted(client, type);
+    LogCustomVoteStarted(client, type);
 }
 
-bool IsMatchingInternalVoteDispatch(int client, const char[] issue, const char[] voteArgument)
+public int CustomVoteMenuHandler(Menu menu, MenuAction action, int param1, int param2)
 {
-    if (client < 1 || client > MaxClients || !g_bInternalVoteDispatch[client])
+    if (action == MenuAction_VoteCancel)
     {
-        return false;
+        RbsCustomVoteType type = g_eCustomVoteType;
+        ResetCustomVoteState();
+
+        AnnounceCustomVoteCancelled(type);
+        char typeName[16];
+        GetCustomVoteTypeLogName(type, typeName, sizeof(typeName));
+
+        RbsVoteLog("RBS SourceMod vote cancelled: type=\"%s\" reason=%d.",
+                   typeName, param1);
+    }
+    else if (action == MenuAction_End)
+    {
+        delete menu;
     }
 
-    return StrEqual(issue, g_sInternalVoteIssue[client], false)
-        && StrEqual(voteArgument, g_sInternalVoteArgument[client], false);
+    return 0;
 }
 
-bool IsSafeInternalVoteIssue(const char[] issue)
+public void CustomVoteResultHandler(
+    Menu menu,
+    int numVotes,
+    int numClients,
+    const int[][] clientInfo,
+    int numItems,
+    const int[][] itemInfo)
 {
-    if (issue[0] == '\0')
-    {
-        return false;
-    }
+    int yesVotes;
+    int noVotes;
 
-    for (int i = 0; issue[i] != '\0'; i++)
+    for (int i = 0; i < numItems; i++)
     {
-        bool alphaNumeric = (issue[i] >= 'A' && issue[i] <= 'Z')
-            || (issue[i] >= 'a' && issue[i] <= 'z')
-            || (issue[i] >= '0' && issue[i] <= '9')
-            || issue[i] == '_';
+        char item[16];
+        menu.GetItem(itemInfo[i][VOTEINFO_ITEM_INDEX], item, sizeof(item));
 
-        if (!alphaNumeric)
+        if (StrEqual(item, "yes", false))
         {
-            return false;
+            yesVotes = itemInfo[i][VOTEINFO_ITEM_VOTES];
+        }
+        else if (StrEqual(item, "no", false))
+        {
+            noVotes = itemInfo[i][VOTEINFO_ITEM_VOTES];
         }
     }
 
-    return true;
-}
+    RbsCustomVoteType type = g_eCustomVoteType;
+    int tickrate = g_iPendingTickrate;
+    char mapName[PLATFORM_MAX_PATH];
+    strcopy(mapName, sizeof(mapName), g_sPendingMap);
 
-bool IsSafeInternalVoteArgument(const char[] voteArgument)
-{
-    for (int i = 0; voteArgument[i] != '\0'; i++)
+    int eligibleClients;
+    for (int i = 0; i < numClients; i++)
     {
-        if (voteArgument[i] == '"'
-            || voteArgument[i] == ';'
-            || voteArgument[i] == '\n'
-            || voteArgument[i] == '\r')
+        if (clientInfo[i][VOTEINFO_CLIENT_INDEX] > 0)
         {
-            return false;
+            eligibleClients++;
         }
     }
 
-    return true;
+    char typeName[16];
+    GetCustomVoteTypeLogName(type, typeName, sizeof(typeName));
+
+    bool passed = yesVotes > noVotes;
+    ResetCustomVoteState();
+
+    if (!passed)
+    {
+        AnnounceCustomVoteResult(type, false, yesVotes, noVotes, tickrate, mapName);
+        RbsVoteLog(
+            "RBS SourceMod vote failed: type=\"%s\" yes=%d no=%d votes=%d eligible=%d.",
+            typeName,
+            yesVotes,
+            noVotes,
+            numVotes,
+            eligibleClients
+        );
+        return;
+    }
+
+    AnnounceCustomVoteResult(type, true, yesVotes, noVotes, tickrate, mapName);
+    RbsVoteLog(
+        "RBS SourceMod vote passed: type=\"%s\" yes=%d no=%d votes=%d eligible=%d tickrate=%d map=\"%s\".",
+        typeName,
+        yesVotes,
+        noVotes,
+        numVotes,
+        eligibleClients,
+        tickrate,
+        mapName
+    );
+
+    switch (type)
+    {
+        case RbsCustomVote_Tickrate:
+        {
+            ExecuteTickrateVoteResult(tickrate);
+        }
+        case RbsCustomVote_Lobby:
+        {
+            CreateTimer(RBS_VOTE_ACTION_DELAY, Timer_ReturnToLobby, _, TIMER_FLAG_NO_MAPCHANGE);
+        }
+        case RbsCustomVote_Map:
+        {
+            DataPack pack = new DataPack();
+            pack.WriteString(mapName);
+
+            CreateTimer(
+                RBS_VOTE_ACTION_DELAY,
+                Timer_ChangeMap,
+                pack,
+                TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE
+            );
+        }
+    }
 }
+
+void ExecuteTickrateVoteResult(int tickrate)
+{
+    char currentMap[PLATFORM_MAX_PATH];
+
+    if (GetCurrentMap(currentMap, sizeof(currentMap)) <= 0)
+    {
+        RbsVoteLog("Tickrate vote passed but current map could not be identified; tickrate=%d.", tickrate);
+        PrintLocalizedActionFailureAll(RbsCustomVote_Tickrate);
+        return;
+    }
+
+    ServerCommand("sv_tickrate %d", tickrate);
+    ServerExecute();
+
+    DataPack pack = new DataPack();
+    pack.WriteString(currentMap);
+
+    CreateTimer(
+        RBS_TICKRATE_RELOAD_DELAY,
+        Timer_ReloadMapAfterTickrate,
+        pack,
+        TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE
+    );
+}
+
+public Action Timer_ReloadMapAfterTickrate(Handle timer, DataPack pack)
+{
+    pack.Reset();
+
+    char mapName[PLATFORM_MAX_PATH];
+    pack.ReadString(mapName, sizeof(mapName));
+
+    ForceChangeLevel(mapName, "RBS tickrate vote passed");
+    return Plugin_Stop;
+}
+
+public Action Timer_ChangeMap(Handle timer, DataPack pack)
+{
+    pack.Reset();
+
+    char mapName[PLATFORM_MAX_PATH];
+    pack.ReadString(mapName, sizeof(mapName));
+
+    // Deliberately no map validation: let the engine attempt the requested map.
+    ForceChangeLevel(mapName, "RBS map vote passed");
+    return Plugin_Stop;
+}
+
+public Action Timer_ReturnToLobby(Handle timer)
+{
+    UserMsg messageId = GetUserMessageId("DisconnectToLobby");
+
+    if (messageId == INVALID_MESSAGE_ID)
+    {
+        RbsVoteLog("Return-to-lobby vote passed but DisconnectToLobby usermessage was unavailable.");
+        PrintLocalizedActionFailureAll(RbsCustomVote_Lobby);
+        return Plugin_Stop;
+    }
+
+    Handle message = StartMessageAll("DisconnectToLobby", USERMSG_RELIABLE);
+
+    if (message == null)
+    {
+        RbsVoteLog("Return-to-lobby vote passed but DisconnectToLobby usermessage could not be started.");
+        PrintLocalizedActionFailureAll(RbsCustomVote_Lobby);
+        return Plugin_Stop;
+    }
+
+    EndMessage();
+    RbsVoteLog("Return-to-lobby action dispatched with DisconnectToLobby usermessage.");
+    return Plugin_Stop;
+}
+
+void ResetCustomVoteState()
+{
+    g_eCustomVoteType = RbsCustomVote_None;
+    g_iPendingTickrate = 0;
+    g_sPendingMap[0] = '\0';
+}
+
 
 bool IsAnyGroupMemberPresent()
 {
@@ -1591,7 +1849,312 @@ void GetLocalizedVoteIssue(const char[] issue, int language, char[] buffer, int 
         return;
     }
 
+    if (StrEqual(issue, "Tickrate", false))
+    {
+        switch (language)
+        {
+            case RBS_VOTE_LANG_ES: strcopy(buffer, maxlen, "cambiar el tickrate");
+            case RBS_VOTE_LANG_PTBR: strcopy(buffer, maxlen, "alterar o tickrate");
+            default: strcopy(buffer, maxlen, "change the tickrate");
+        }
+        return;
+    }
+
+    if (StrEqual(issue, "ChangeMap", false))
+    {
+        switch (language)
+        {
+            case RBS_VOTE_LANG_ES: strcopy(buffer, maxlen, "cambiar el mapa");
+            case RBS_VOTE_LANG_PTBR: strcopy(buffer, maxlen, "mudar o mapa");
+            default: strcopy(buffer, maxlen, "change the map");
+        }
+        return;
+    }
+
     strcopy(buffer, maxlen, issue);
+}
+
+
+void PrintLocalizedCommandUsage(int client, RbsCustomVoteType type)
+{
+    int language = GetRbsVoteLanguageIndex(client);
+
+    switch (type)
+    {
+        case RbsCustomVote_Tickrate:
+        {
+            switch (language)
+            {
+                case RBS_VOTE_LANG_ES: PrintToChat(client, "%s Uso: \x04!tickrate/!tick <30-100>\x01.", CHAT_PREFIX);
+                case RBS_VOTE_LANG_PTBR: PrintToChat(client, "%s Uso: \x04!tickrate/!tick <30-100>\x01.", CHAT_PREFIX);
+                default: PrintToChat(client, "%s Usage: \x04!tickrate/!tick <30-100>\x01.", CHAT_PREFIX);
+            }
+        }
+        case RbsCustomVote_Lobby:
+        {
+            switch (language)
+            {
+                case RBS_VOTE_LANG_ES: PrintToChat(client, "%s Uso: \x04!lobby\x01.", CHAT_PREFIX);
+                case RBS_VOTE_LANG_PTBR: PrintToChat(client, "%s Uso: \x04!lobby\x01.", CHAT_PREFIX);
+                default: PrintToChat(client, "%s Usage: \x04!lobby\x01.", CHAT_PREFIX);
+            }
+        }
+        case RbsCustomVote_Map:
+        {
+            switch (language)
+            {
+                case RBS_VOTE_LANG_ES: PrintToChat(client, "%s Uso: \x04!map <nombre_del_mapa>\x01.", CHAT_PREFIX);
+                case RBS_VOTE_LANG_PTBR: PrintToChat(client, "%s Uso: \x04!map <nome_do_mapa>\x01.", CHAT_PREFIX);
+                default: PrintToChat(client, "%s Usage: \x04!map <map_name>\x01.", CHAT_PREFIX);
+            }
+        }
+    }
+}
+
+void PrintLocalizedTickrateUnavailable(int client)
+{
+    switch (GetRbsVoteLanguageIndex(client))
+    {
+        case RBS_VOTE_LANG_ES: PrintToChat(client, "%s El servidor no expone el comando \x04sv_tickrate\x01.", CHAT_PREFIX);
+        case RBS_VOTE_LANG_PTBR: PrintToChat(client, "%s O servidor não expõe o comando \x04sv_tickrate\x01.", CHAT_PREFIX);
+        default: PrintToChat(client, "%s The server does not expose the \x04sv_tickrate\x01 command.", CHAT_PREFIX);
+    }
+}
+
+void PrintLocalizedTickrateRange(int client)
+{
+    switch (GetRbsVoteLanguageIndex(client))
+    {
+        case RBS_VOTE_LANG_ES: PrintToChat(client, "%s El tickrate debe ser un número entero entre \x04%d\x01 y \x04%d\x01.", CHAT_PREFIX, RBS_TICKRATE_MIN, RBS_TICKRATE_MAX);
+        case RBS_VOTE_LANG_PTBR: PrintToChat(client, "%s O tickrate deve ser um número inteiro entre \x04%d\x01 e \x04%d\x01.", CHAT_PREFIX, RBS_TICKRATE_MIN, RBS_TICKRATE_MAX);
+        default: PrintToChat(client, "%s Tickrate must be a whole number from \x04%d\x01 to \x04%d\x01.", CHAT_PREFIX, RBS_TICKRATE_MIN, RBS_TICKRATE_MAX);
+    }
+}
+
+void PrintLocalizedVoteInProgress(int client)
+{
+    switch (GetRbsVoteLanguageIndex(client))
+    {
+        case RBS_VOTE_LANG_ES: PrintToChat(client, "%s Ya hay otra votación en curso.", CHAT_PREFIX);
+        case RBS_VOTE_LANG_PTBR: PrintToChat(client, "%s Outra votação já está em andamento.", CHAT_PREFIX);
+        default: PrintToChat(client, "%s Another vote is already in progress.", CHAT_PREFIX);
+    }
+}
+
+void PrintLocalizedNoVoters(int client)
+{
+    switch (GetRbsVoteLanguageIndex(client))
+    {
+        case RBS_VOTE_LANG_ES: PrintToChat(client, "%s No hay jugadores elegibles para votar.", CHAT_PREFIX);
+        case RBS_VOTE_LANG_PTBR: PrintToChat(client, "%s Não há jogadores elegíveis para votar.", CHAT_PREFIX);
+        default: PrintToChat(client, "%s No eligible players are available to vote.", CHAT_PREFIX);
+    }
+}
+
+void PrintLocalizedVoteStartFailed(int client)
+{
+    switch (GetRbsVoteLanguageIndex(client))
+    {
+        case RBS_VOTE_LANG_ES: PrintToChat(client, "%s No se pudo iniciar la votación.", CHAT_PREFIX);
+        case RBS_VOTE_LANG_PTBR: PrintToChat(client, "%s Não foi possível iniciar a votação.", CHAT_PREFIX);
+        default: PrintToChat(client, "%s The vote could not be started.", CHAT_PREFIX);
+    }
+}
+
+void AnnounceCustomVoteStarted(int caller, RbsCustomVoteType type)
+{
+    for (int recipient = 1; recipient <= MaxClients; recipient++)
+    {
+        if (!IsValidHumanClient(recipient))
+        {
+            continue;
+        }
+
+        int language = GetRbsVoteLanguageIndex(recipient);
+
+        switch (type)
+        {
+            case RbsCustomVote_Tickrate:
+            {
+                switch (language)
+                {
+                    case RBS_VOTE_LANG_ES: CPrintToChatEx(recipient, caller, "%s {teamcolor}%N \x01inició una votación para cambiar el tickrate a \x05%d\x01.", CHAT_PREFIX, caller, g_iPendingTickrate);
+                    case RBS_VOTE_LANG_PTBR: CPrintToChatEx(recipient, caller, "%s {teamcolor}%N \x01iniciou uma votação para alterar o tickrate para \x05%d\x01.", CHAT_PREFIX, caller, g_iPendingTickrate);
+                    default: CPrintToChatEx(recipient, caller, "%s {teamcolor}%N \x01started a vote to change the tickrate to \x05%d\x01.", CHAT_PREFIX, caller, g_iPendingTickrate);
+                }
+            }
+            case RbsCustomVote_Lobby:
+            {
+                switch (language)
+                {
+                    case RBS_VOTE_LANG_ES: CPrintToChatEx(recipient, caller, "%s {teamcolor}%N \x01inició una votación para volver al lobby.", CHAT_PREFIX, caller);
+                    case RBS_VOTE_LANG_PTBR: CPrintToChatEx(recipient, caller, "%s {teamcolor}%N \x01iniciou uma votação para voltar ao lobby.", CHAT_PREFIX, caller);
+                    default: CPrintToChatEx(recipient, caller, "%s {teamcolor}%N \x01started a vote to return to the lobby.", CHAT_PREFIX, caller);
+                }
+            }
+            case RbsCustomVote_Map:
+            {
+                switch (language)
+                {
+                    case RBS_VOTE_LANG_ES: CPrintToChatEx(recipient, caller, "%s {teamcolor}%N \x01inició una votación para cambiar al mapa \x05%s\x01.", CHAT_PREFIX, caller, g_sPendingMap);
+                    case RBS_VOTE_LANG_PTBR: CPrintToChatEx(recipient, caller, "%s {teamcolor}%N \x01iniciou uma votação para mudar para o mapa \x05%s\x01.", CHAT_PREFIX, caller, g_sPendingMap);
+                    default: CPrintToChatEx(recipient, caller, "%s {teamcolor}%N \x01started a vote to change to map \x05%s\x01.", CHAT_PREFIX, caller, g_sPendingMap);
+                }
+            }
+        }
+    }
+}
+
+void AnnounceCustomVoteCancelled(RbsCustomVoteType type)
+{
+    if (type == RbsCustomVote_None)
+    {
+        return;
+    }
+
+    for (int recipient = 1; recipient <= MaxClients; recipient++)
+    {
+        if (!IsValidHumanClient(recipient))
+        {
+            continue;
+        }
+
+        switch (GetRbsVoteLanguageIndex(recipient))
+        {
+            case RBS_VOTE_LANG_ES: PrintToChat(recipient, "%s La votación fue cancelada.", CHAT_PREFIX);
+            case RBS_VOTE_LANG_PTBR: PrintToChat(recipient, "%s A votação foi cancelada.", CHAT_PREFIX);
+            default: PrintToChat(recipient, "%s The vote was cancelled.", CHAT_PREFIX);
+        }
+    }
+}
+
+void AnnounceCustomVoteResult(
+    RbsCustomVoteType type,
+    bool passed,
+    int yesVotes,
+    int noVotes,
+    int tickrate,
+    const char[] mapName)
+{
+    for (int recipient = 1; recipient <= MaxClients; recipient++)
+    {
+        if (!IsValidHumanClient(recipient))
+        {
+            continue;
+        }
+
+        int language = GetRbsVoteLanguageIndex(recipient);
+
+        if (!passed)
+        {
+            switch (language)
+            {
+                case RBS_VOTE_LANG_ES: PrintToChat(recipient, "%s Votación rechazada (\x04Sí %d\x01 / \x04No %d\x01).", CHAT_PREFIX, yesVotes, noVotes);
+                case RBS_VOTE_LANG_PTBR: PrintToChat(recipient, "%s Votação rejeitada (\x04Sim %d\x01 / \x04Não %d\x01).", CHAT_PREFIX, yesVotes, noVotes);
+                default: PrintToChat(recipient, "%s Vote failed (\x04Yes %d\x01 / \x04No %d\x01).", CHAT_PREFIX, yesVotes, noVotes);
+            }
+            continue;
+        }
+
+        switch (type)
+        {
+            case RbsCustomVote_Tickrate:
+            {
+                switch (language)
+                {
+                    case RBS_VOTE_LANG_ES: PrintToChat(recipient, "%s Votación aprobada (\x04Sí %d\x01 / \x04No %d\x01). Cambiando a \x05%d tick\x01.", CHAT_PREFIX, yesVotes, noVotes, tickrate);
+                    case RBS_VOTE_LANG_PTBR: PrintToChat(recipient, "%s Votação aprovada (\x04Sim %d\x01 / \x04Não %d\x01). Alterando para \x05%d tick\x01.", CHAT_PREFIX, yesVotes, noVotes, tickrate);
+                    default: PrintToChat(recipient, "%s Vote passed (\x04Yes %d\x01 / \x04No %d\x01). Changing to \x05%d tick\x01.", CHAT_PREFIX, yesVotes, noVotes, tickrate);
+                }
+            }
+            case RbsCustomVote_Lobby:
+            {
+                switch (language)
+                {
+                    case RBS_VOTE_LANG_ES: PrintToChat(recipient, "%s Votación aprobada (\x04Sí %d\x01 / \x04No %d\x01). Volviendo al lobby.", CHAT_PREFIX, yesVotes, noVotes);
+                    case RBS_VOTE_LANG_PTBR: PrintToChat(recipient, "%s Votação aprovada (\x04Sim %d\x01 / \x04Não %d\x01). Voltando ao lobby.", CHAT_PREFIX, yesVotes, noVotes);
+                    default: PrintToChat(recipient, "%s Vote passed (\x04Yes %d\x01 / \x04No %d\x01). Returning to the lobby.", CHAT_PREFIX, yesVotes, noVotes);
+                }
+            }
+            case RbsCustomVote_Map:
+            {
+                switch (language)
+                {
+                    case RBS_VOTE_LANG_ES: PrintToChat(recipient, "%s Votación aprobada (\x04Sí %d\x01 / \x04No %d\x01). Cambiando al mapa \x05%s\x01.", CHAT_PREFIX, yesVotes, noVotes, mapName);
+                    case RBS_VOTE_LANG_PTBR: PrintToChat(recipient, "%s Votação aprovada (\x04Sim %d\x01 / \x04Não %d\x01). Mudando para o mapa \x05%s\x01.", CHAT_PREFIX, yesVotes, noVotes, mapName);
+                    default: PrintToChat(recipient, "%s Vote passed (\x04Yes %d\x01 / \x04No %d\x01). Changing to map \x05%s\x01.", CHAT_PREFIX, yesVotes, noVotes, mapName);
+                }
+            }
+        }
+    }
+}
+
+void PrintLocalizedActionFailureAll(RbsCustomVoteType type)
+{
+    for (int recipient = 1; recipient <= MaxClients; recipient++)
+    {
+        if (!IsValidHumanClient(recipient))
+        {
+            continue;
+        }
+
+        int language = GetRbsVoteLanguageIndex(recipient);
+
+        switch (type)
+        {
+            case RbsCustomVote_Tickrate:
+            {
+                switch (language)
+                {
+                    case RBS_VOTE_LANG_ES: PrintToChat(recipient, "%s La votación pasó, pero no se pudo recargar el mapa actual.", CHAT_PREFIX);
+                    case RBS_VOTE_LANG_PTBR: PrintToChat(recipient, "%s A votação passou, mas não foi possível recarregar o mapa atual.", CHAT_PREFIX);
+                    default: PrintToChat(recipient, "%s The vote passed, but the current map could not be reloaded.", CHAT_PREFIX);
+                }
+            }
+            case RbsCustomVote_Lobby:
+            {
+                switch (language)
+                {
+                    case RBS_VOTE_LANG_ES: PrintToChat(recipient, "%s La votación pasó, pero no se pudo enviar el regreso al lobby.", CHAT_PREFIX);
+                    case RBS_VOTE_LANG_PTBR: PrintToChat(recipient, "%s A votação passou, mas não foi possível enviar o retorno ao lobby.", CHAT_PREFIX);
+                    default: PrintToChat(recipient, "%s The vote passed, but the return-to-lobby action could not be sent.", CHAT_PREFIX);
+                }
+            }
+        }
+    }
+}
+
+void LogCustomVoteStarted(int caller, RbsCustomVoteType type)
+{
+    char value[PLATFORM_MAX_PATH];
+    value[0] = '\0';
+
+    switch (type)
+    {
+        case RbsCustomVote_Tickrate: IntToString(g_iPendingTickrate, value, sizeof(value));
+        case RbsCustomVote_Map: strcopy(value, sizeof(value), g_sPendingMap);
+    }
+
+    char typeName[16];
+    GetCustomVoteTypeLogName(type, typeName, sizeof(typeName));
+
+    RbsVoteLog(
+        "RBS SourceMod vote started: caller=\"%L\" type=\"%s\" value=\"%s\".",
+        caller,
+        typeName,
+        value
+    );
+}
+
+void GetCustomVoteTypeLogName(RbsCustomVoteType type, char[] buffer, int maxlen)
+{
+    switch (type)
+    {
+        case RbsCustomVote_Tickrate: strcopy(buffer, maxlen, "tickrate");
+        case RbsCustomVote_Lobby: strcopy(buffer, maxlen, "lobby");
+        case RbsCustomVote_Map: strcopy(buffer, maxlen, "map");
+        default: strcopy(buffer, maxlen, "none");
+    }
 }
 
 void PlayBuzzer()

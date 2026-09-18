@@ -24,15 +24,18 @@
  * 18. Use one shared one-second timer to blink every living black-and-white Survivor.
  * 19. Give mounted machine guns and miniguns full 360-degree yaw while preserving vertical aim limits.
  * 20. Bots with an active round upgrade keep the effect and must never run out of primary reserve ammo.
+ * 21. Invisible/air-wall collision removal is part of realism and uses l4d2_rbs_realism gamedata.
  */
 
 #include <sourcemod>
 #include <sdktools>
 #include <sdkhooks>
+#include <dhooks>
 #include <left4dhooks>
 #include <multicolors>
 
-#define PLUGIN_VERSION "1.19"
+#define PLUGIN_VERSION "1.20"
+#define GAMEDATA "l4d2_rbs_realism"
 
 #define TEAM_SURVIVOR 2
 #define TEAM_INFECTED 3
@@ -77,6 +80,42 @@
 #define GL_FULL_RESERVE_AMMO 50
 
 #define NUM_COMMON_FLOAT_ATTRIBUTES 9
+
+
+methodmap GameDataWrapper < GameData
+{
+    public GameDataWrapper(const char[] file)
+    {
+        GameData gd = new GameData(file);
+
+        if (!gd)
+            SetFailState("[RBS REALISM] Missing gamedata file \"%s\".", file);
+
+        return view_as<GameDataWrapper>(gd);
+    }
+
+    public DynamicDetour CreateDetourOrFail(const char[] name,
+                                             bool now = true,
+                                             DHookCallback preHook = INVALID_FUNCTION,
+                                             DHookCallback postHook = INVALID_FUNCTION)
+    {
+        DynamicDetour detour = DynamicDetour.FromConf(this, name);
+
+        if (!detour)
+            SetFailState("[RBS REALISM] Missing detour setup \"%s\".", name);
+
+        if (now)
+        {
+            if (preHook != INVALID_FUNCTION && !detour.Enable(Hook_Pre, preHook))
+                SetFailState("[RBS REALISM] Failed pre-detour \"%s\".", name);
+
+            if (postHook != INVALID_FUNCTION && !detour.Enable(Hook_Post, postHook))
+                SetFailState("[RBS REALISM] Failed post-detour \"%s\".", name);
+        }
+
+        return detour;
+    }
+}
 
 public Plugin myinfo =
 {
@@ -221,6 +260,8 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errMax)
 
 public void OnPluginStart()
 {
+    InitAirWallDetours();
+
     HookExistingCommonInfected();
     HookExistingClientDamage();
 
@@ -242,6 +283,40 @@ public void OnPluginStart()
     StartBlackWhiteBlinkTimer();
     StartWeaponPatchCycle();
     QueueMountedGunPatch(MOUNTED_GUN_FIRST_PATCH_DELAY);
+}
+
+
+void InitAirWallDetours()
+{
+    GameDataWrapper gd = new GameDataWrapper(GAMEDATA);
+
+    delete gd.CreateDetourOrFail(
+        "CTerrorPlayer::PlayerSolidMask",
+        true,
+        _,
+        DTR_CTerrorPlayer_PlayerSolidMask_Post
+    );
+
+    delete gd.CreateDetourOrFail(
+        "CTerrorGameMovement::PlayerSolidMask",
+        true,
+        _,
+        DTR_CTerrorGameMovement_PlayerSolidMask_Post
+    );
+
+    delete gd;
+}
+
+MRESReturn DTR_CTerrorPlayer_PlayerSolidMask_Post(int pThis, DHookReturn hReturn)
+{
+    hReturn.Value = MASK_SHOT_HULL;
+    return MRES_Override;
+}
+
+MRESReturn DTR_CTerrorGameMovement_PlayerSolidMask_Post(int pThis, DHookReturn hReturn, DHookParam hParams)
+{
+    hReturn.Value = MASK_SHOT_HULL;
+    return MRES_Override;
 }
 
 public void OnMapStart()

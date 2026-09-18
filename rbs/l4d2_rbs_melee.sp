@@ -6,7 +6,7 @@
 #include <sdkhooks>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION "1.0.5"
+#define PLUGIN_VERSION "1.0.6"
 
 #define TEAM_SURVIVOR 2
 #define TEAM_INFECTED 3
@@ -41,6 +41,7 @@ float g_fPainPillsDecayRate = 0.27;
 
 bool g_bDamageHooked[MAX_ENTITY_INDEX + 1];
 bool g_bStartSkipQueued[MAXPLAYERS + 1];
+bool g_bFirstMeleeStaggerUsed[MAX_ENTITY_INDEX + 1];
 bool g_bApplyingNpcStaggerDamage;
 
 
@@ -67,6 +68,7 @@ public void OnPluginStart()
     }
 
     HookEvent("infected_death", Event_InfectedDeath, EventHookMode_Post);
+    HookEvent("player_spawn", Event_PlayerSpawn, EventHookMode_Post);
     HookEvent("player_death", Event_PlayerDeath, EventHookMode_Post);
     HookEvent("witch_killed", Event_WitchKilled, EventHookMode_Post);
 
@@ -100,6 +102,7 @@ public void OnClientDisconnect(int client)
 
     g_bDamageHooked[client] = false;
     g_bStartSkipQueued[client] = false;
+    g_bFirstMeleeStaggerUsed[client] = false;
 }
 
 public void OnEntityCreated(int entity, const char[] classname)
@@ -115,6 +118,7 @@ public void OnEntityDestroyed(int entity)
     if (entity > 0 && entity <= MAX_ENTITY_INDEX)
     {
         g_bDamageHooked[entity] = false;
+        g_bFirstMeleeStaggerUsed[entity] = false;
     }
 }
 
@@ -228,6 +232,7 @@ public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &dam
     }
 
     bool chainsawHit = IsChainsawEntity(weapon);
+    bool meleeHit = IsMeleeEntity(weapon);
     bool healingMeleeHit = chainsawHit || IsHealingMeleeEntity(weapon);
 
     if (healingMeleeHit && damage > 0.0 && IsZombieTarget(victim))
@@ -235,24 +240,48 @@ public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &dam
         GiveMeleeTempHealth(attacker);
     }
 
-    if (!chainsawHit || !IsValidStaggerTarget(victim))
+    // Chainsaw keeps its existing always-stagger behavior.
+    if (chainsawHit && IsValidStaggerTarget(victim))
     {
+        StaggerMeleeVictim(attacker, victim);
+
+        if (victim <= MaxClients
+            && GetClientTeam(victim) == TEAM_SURVIVOR
+            && GetClientTeam(attacker) == TEAM_SURVIVOR)
+        {
+            damage = 0.0;
+            return Plugin_Changed;
+        }
+
         return Plugin_Continue;
     }
 
-    StaggerChainsawVictim(attacker, victim);
-
-    if (victim <= MaxClients
-        && GetClientTeam(victim) == TEAM_SURVIVOR
-        && GetClientTeam(attacker) == TEAM_SURVIVOR)
+    // Every other melee weapon staggers a Special/Tank/Witch only on the
+    // first damaging melee hit received by that spawned target.
+    if (meleeHit
+        && damage > 0.0
+        && IsFirstMeleeStaggerTarget(victim)
+        && !g_bFirstMeleeStaggerUsed[victim])
     {
-        damage = 0.0;
-        return Plugin_Changed;
+        g_bFirstMeleeStaggerUsed[victim] = true;
+        StaggerMeleeVictim(attacker, victim);
     }
 
     return Plugin_Continue;
 }
 
+
+public Action Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+
+    if (client > 0 && client <= MaxClients)
+    {
+        g_bFirstMeleeStaggerUsed[client] = false;
+    }
+
+    return Plugin_Continue;
+}
 
 public Action Event_InfectedDeath(Event event, const char[] name, bool dontBroadcast)
 {
@@ -356,7 +385,19 @@ int GetSupportedHitWeapon(int attacker, int inflictor)
 
 bool IsSupportedWeaponEntity(int weapon)
 {
-    return IsChainsawEntity(weapon) || IsHealingMeleeEntity(weapon);
+    return IsChainsawEntity(weapon) || IsMeleeEntity(weapon);
+}
+
+bool IsMeleeEntity(int weapon)
+{
+    if (weapon <= MaxClients || !IsValidEntity(weapon))
+    {
+        return false;
+    }
+
+    char classname[32];
+    GetEntityClassname(weapon, classname, sizeof(classname));
+    return StrEqual(classname, MELEE_CLASS, false);
 }
 
 bool IsHealingMeleeEntity(int weapon)
@@ -442,6 +483,30 @@ bool IsValidStaggerTarget(int victim)
     return IsStaggerableNpcClass(classname);
 }
 
+bool IsFirstMeleeStaggerTarget(int victim)
+{
+    if (victim <= 0 || victim > MAX_ENTITY_INDEX || !IsValidEntity(victim))
+    {
+        return false;
+    }
+
+    // All live infected-player classes qualify, including Tank.
+    if (victim <= MaxClients)
+    {
+        return IsClientInGame(victim)
+            && IsPlayerAlive(victim)
+            && GetClientTeam(victim) == TEAM_INFECTED;
+    }
+
+    // For NPC entities, only Witch/Witch Bride qualify.
+    // Common infected are intentionally excluded from the new first-hit rule.
+    char classname[64];
+    GetEntityClassname(victim, classname, sizeof(classname));
+
+    return StrEqual(classname, "witch", false)
+        || StrEqual(classname, "witch_bride", false);
+}
+
 bool IsZombieTarget(int victim)
 {
     if (victim <= 0 || victim > MAX_ENTITY_INDEX || !IsValidEntity(victim))
@@ -461,7 +526,7 @@ bool IsZombieTarget(int victim)
     return IsStaggerableNpcClass(classname);
 }
 
-void StaggerChainsawVictim(int attacker, int victim)
+void StaggerMeleeVictim(int attacker, int victim)
 {
     if (victim <= MaxClients)
     {

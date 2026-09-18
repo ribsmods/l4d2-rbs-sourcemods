@@ -17,6 +17,49 @@
  * 11. Keep BAN_MINUTES as the single ban-duration value used by the database, logs and chat.
  */
 
+// Version 1.29 - Remove unused attacker parameter from friendly-fire damage type helper.
+// Version 1.28 - Replace the persistent killer-cookie table with a permanent friendly-fire event ledger.
+//                l4d2_friendly_fire records every pass-through FF damage event between real human Survivors
+//                with database time, both names/SteamIDs, damage type and damage value. Incaps and kills are
+//                stored as explicit event rows. On a real-human FF incap, the shared gamesdb ledger is checked
+//                for any kill by that attacker in the previous 20 minutes; a match triggers the existing timed
+//                griefer ban, public announcement and kick. The ledger is never cleared on round/map completion.
+// Version 1.27 - Fix SourcePawn compilation errors from adjacent string literals in the persistent killer-cookie SQL/logging code.
+//                Behavior is unchanged from 1.26.
+// Version 1.26 - Replace the round-scoped griefer flag with a persistent SteamID-backed killer cookie.
+//                Killing a real human Survivor arms the cookie in the shared gamesdb database.
+//                The cookie survives reconnects, map changes, retries and switching RBS servers.
+//                It is cleared only when that player is an active human Survivor at a successful chapter/finale
+//                completion (map_transition or finale_vehicle_leaving), matching the completion events used by
+//                l4d2_rbs_laugh. If a cookie holder later incapacitates a real human Survivor, immediately save
+//                the existing timed group TK ban, announce it and kick the attacker. Bots do not count.
+// Version 1.25 - Add a round-scoped human-griefer escalation rule.
+//                Killing a real human Survivor arms a SteamID-backed flag for the rest of the round.
+//                If that same player later incapacitates any real human Survivor, immediately save the
+//                existing timed group TK ban, announce it, and kick the attacker. Bots do not count.
+//                The flag survives AFK/team changes and reconnects within the same round, and resets next round.
+// Version 1.24 - Refactor FF around member/non-member Survivor relationships and responsible human identity.
+//                Universal bile/domination protection runs before membership rules for every Survivor body.
+//                Non-member/bot victims are always damageable; only active members and AFK member bots are protected.
+//                AFK member bots inherit the member identity for grace counters and Rank penalties.
+//                Reflected and self-inflicted damage remain categorically Rank-neutral.
+// Version 1.23 - Make self-damage categorically Rank-neutral at the FF attribution layer.
+//                Self-damage clears stale FF attribution and can never qualify for immediate, incap or kill Rank reductions.
+// Version 1.22 - Route member bullet and melee friendly fire through the same grace/reflection guard.
+//                Only member grace hits that actually damage the victim can reduce Rank; reflected hits stay Rank-neutral.
+//                Reject Rank payout requests for non-members at the FF Rank wrapper.
+// Version 1.21 - Restrict Rank payout reductions to allowed bullet/melee friendly fire only.
+//                Keep allowed non-bullet/non-melee Survivor damage Rank-neutral, including incap/kill attribution.
+// Version 1.20 - Make self-caused Survivor damage bypass FF classification before fire/aim handling.
+//                Fire against another Survivor remains exclusively center/escape based and never uses the direct-aim test.
+// Version 1.18 - Prioritize pure-bot bypass, bile/pin rescue immunity, then fire, then direct-aim FF classification.
+// Version 1.17 - Remove obsolete AFK group-member bot helper left unused after claimed/unclaimed bot handling was simplified.
+// Version 1.16 - Let completely unclaimed Survivor bots receive all damage with no FF protection, watch, reflection or Rank penalty.
+//                Treat a bot claimed by a connected human spectator as that player for all FF rules.
+// Version 1.15 - Make Survivor-owned fire use its own reaction/escape system with no member rules and no Rank penalties.
+//                Reflect fire only when the victim was already incapacitated on the first fire hit.
+//                Send ordinary non-reflected FF payout reductions to RBS Rank; reflected FF is Rank-neutral.
+//                Send confirmed FF incap/kill reductions without immediate point punishment.
 // Version 1.14 - Group unintentional blocked damage by responsible attacker and log it once after a 1-second quiet-period debounce.
 // Version 1.13 - Request a native RBS kick vote immediately when friendly-fire damage is reflected.
 // Version 1.12 - Count Survivor friendly fire only when the responsible Survivor is directly aiming at the victim.
@@ -40,7 +83,7 @@
 #include <l4d2_rbs_pdata>
 #include <l4d2_rbs_vote>
 
-#define PLUGIN_VERSION "1.14"
+#define PLUGIN_VERSION "1.29"
 
 #define TEAM_SURVIVOR 2
 #define FULL_HEALTH 100
@@ -66,6 +109,15 @@
 #define MAX_ENTITY_SLOTS 2048
 #define HAZARD_OWNER_DURATION 45.0
 #define INTENT_LOG_DEBOUNCE 1.0
+#define FIRE_REACTION_SECONDS 0.5
+#define FIRE_ESCAPE_CHECK_SECONDS 0.5
+#define FIRE_EXPOSURE_RESET_SECONDS 1.0
+#define FIRE_ESCAPE_MIN_SPEED 35.0
+#define FIRE_ESCAPE_MIN_PROGRESS 12.0
+#define FF_EVENT_ATTRIBUTION_WINDOW 1.5
+#define FF_DAMAGE_PAYOUT_REDUCTION 0.10
+#define FF_INCAP_PAYOUT_REDUCTION 0.30
+#define FF_KILL_PAYOUT_REDUCTION 0.50
 #define FIRE_DETONATION_MEMORY 2.0
 #define FIRE_DETONATION_RADIUS 320.0
 #define MODEL_GASCAN       "models/props_junk/gascan001a.mdl"
@@ -74,12 +126,22 @@
 
 #define DATABASE_CONFIG "gamesdb"
 #define DATABASE_TABLE "steam_users"
+#define FRIENDLY_FIRE_TABLE "l4d2_friendly_fire"
+#define FF_KILL_LOOKBACK_MINUTES 20
 
 enum PunishCause
 {
     PunishCause_None = 0,
     PunishCause_ReflectedFriendlyFire,
     PunishCause_FallDamage
+};
+
+enum FireExposureState
+{
+    FireExposure_None = 0,
+    FireExposure_Escaping,
+    FireExposure_SelfResponsible,
+    FireExposure_IncappedAtFirstHit
 };
 
 enum RbsFfLanguage
@@ -96,6 +158,15 @@ char g_sFriendlyFireBanMessage[Language_Count][128] =
     "\x03%s \x01foi \x05banido\x01 por \x04%d minutos\x01 devido a fogo amigo.",
     "\x03%s \x01fue \x05baneado\x01 por \x04%d minutos\x01 debido al fuego amigo."
 };
+
+char g_sGrieferKickMessage[Language_Count][160] =
+{
+    "Griefing: a recent team kill was followed by a team incapacitation. Banned for %d minutes.",
+    "Griefing: uma morte recente de aliado foi seguida por uma incapacitação. Banido por %d minutos.",
+    "Griefing: una muerte reciente de un aliado fue seguida por una incapacitación. Baneado por %d minutos."
+};
+
+native bool RBSRank_AddPayoutReduction(int client, float amount, bool immediatePunishment);
 
 #if !defined IN_ATTACK
 #define IN_ATTACK (1 << 0)
@@ -121,6 +192,7 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errMax)
     // Friendly-fire protection must keep working even if l4d2_rbs_vote is
     // temporarily unavailable. The kick-vote native is used when present.
     MarkNativeAsOptional("RBSVote_CallKickVote");
+    MarkNativeAsOptional("RBSRank_AddPayoutReduction");
     return APLRes_Success;
 }
 
@@ -148,6 +220,14 @@ float g_fNextFriendlyFireKickVoteAt[MAXPLAYERS + 1];
 int g_iWatchUserId[MAXPLAYERS + 1];
 char g_sWatchIdentity[MAXPLAYERS + 1][64];
 char g_sWatchName[MAXPLAYERS + 1][MAX_NAME_LENGTH];
+
+// Shared friendly-fire event ledger / high-confidence griefer escalation.
+// The database is authoritative across RBS servers. The local kill timestamp is
+// only a short race-proof cache for a kill whose asynchronous INSERT may not yet
+// be visible when the same player immediately causes an incap on this server.
+bool g_bFriendlyFireTableReady;
+bool g_bRecentKillCheckPending[MAXPLAYERS + 1];
+int g_iRecentHumanKillTime[MAXPLAYERS + 1];
 
 Handle g_hWatchTimer[MAXPLAYERS + 1];
 
@@ -195,6 +275,20 @@ char g_sIntentLogVictims[MAXPLAYERS + 1][512];
 char g_sIntentLogSource[MAXPLAYERS + 1][96];
 char g_sIntentLogReason[MAXPLAYERS + 1][96];
 
+FireExposureState g_eFireExposureState[MAXPLAYERS + 1];
+int g_iFireExposureOwnerUserId[MAXPLAYERS + 1];
+float g_fFireLastHitAt[MAXPLAYERS + 1];
+float g_fFireNextCheckAt[MAXPLAYERS + 1];
+float g_fFireCheckpointAt[MAXPLAYERS + 1];
+float g_fFireCheckpointRadius[MAXPLAYERS + 1];
+float g_vFireCheckpointPosition[MAXPLAYERS + 1][3];
+float g_vFireCenter[MAXPLAYERS + 1][3];
+
+int g_iRecentFfAttackerUserId[MAXPLAYERS + 1];
+float g_fRecentFfDamageAt[MAXPLAYERS + 1];
+bool g_bRecentFfRankEligible[MAXPLAYERS + 1];
+bool g_bRecentFfWasFire[MAXPLAYERS + 1];
+
 public void OnPluginStart()
 {
     EngineVersion game = GetEngineVersion();
@@ -230,8 +324,8 @@ public void OnPluginStart()
     HookEventEx("mission_lost", Event_RoundEnd, EventHookMode_PostNoCopy);
     HookEventEx("finale_vehicle_leaving", Event_RoundEnd, EventHookMode_PostNoCopy);
 
-    // These successful completion events lead to a real map change and engine-generated
-    // client disconnect callbacks. Clear TK state before those callbacks arrive.
+    // These map-change events lead to engine-generated client disconnect callbacks.
+    // Keep the existing TK cleanup timing; the permanent FF ledger is never cleared.
     HookEventEx("map_transition", Event_MapChange, EventHookMode_PostNoCopy);
     HookEventEx("finale_win", Event_MapChange, EventHookMode_PostNoCopy);
 
@@ -282,7 +376,17 @@ public void SQL_OnConnect(Handle owner, Handle hndl, const char[] error, any dat
 
     g_hDatabase = view_as<Database>(hndl);
     g_bDatabaseReady = true;
+    g_bFriendlyFireTableReady = false;
     RbsFfLog("Database connection established: config=\"%s\".", DATABASE_CONFIG);
+
+    char query[2048];
+    Format(
+        query,
+        sizeof(query),
+        "CREATE TABLE IF NOT EXISTS `%s` (`id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, `event_time` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, `attacker_name` VARCHAR(128) NOT NULL DEFAULT '', `attacker_steamid` VARCHAR(64) NOT NULL, `victim_name` VARCHAR(128) NOT NULL DEFAULT '', `victim_steamid` VARCHAR(64) NOT NULL, `damage_type` VARCHAR(32) NOT NULL, `damage_value` DOUBLE NOT NULL DEFAULT 0, PRIMARY KEY (`id`), INDEX `idx_ff_attacker_type_time` (`attacker_steamid`, `damage_type`, `event_time`), INDEX `idx_ff_victim_time` (`victim_steamid`, `event_time`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;",
+        FRIENDLY_FIRE_TABLE
+    );
+    SQL_TQuery(g_hDatabase, SQL_OnFriendlyFireTableReady, query);
 }
 
 public void SQL_OnQueryComplete(Handle owner, Handle hndl, const char[] error, any data)
@@ -304,12 +408,13 @@ public void OnMapEnd()
     RbsFfLog("Map ended: map=\"%s\".", mapName);
 
     g_bRoundEnded = true;
-
     for (int client = 1; client <= MaxClients; client++)
     {
         ClearWatchState(client, true);
         ClearSavedProtectedState(client);
         ClearMemberTkGuardState(client);
+        ClearFireExposure(client);
+        ClearRecentFriendlyFireAttribution(client);
         g_bBoomed[client] = false;
         ClearPinnedRescueState(client);
         g_fRescueFriendlyFireUntil[client] = 0.0;
@@ -328,6 +433,8 @@ public void OnClientPutInServer(int client)
     ClearWatchState(client, true);
     ClearSavedProtectedState(client);
     ClearMemberTkGuardState(client);
+    ClearFireExposure(client);
+    ClearRecentFriendlyFireAttribution(client);
     g_ePendingPunishCause[client] = PunishCause_None;
     g_iPendingPunishVictimUserId[client] = 0;
     g_fNextHealAuditAt[client] = 0.0;
@@ -336,6 +443,8 @@ public void OnClientPutInServer(int client)
     ClearPinnedRescueState(client);
     g_fRescueFriendlyFireUntil[client] = 0.0;
     ClearClientHazardTracking(client);
+    g_bRecentKillCheckPending[client] = false;
+    g_iRecentHumanKillTime[client] = 0;
 }
 
 public void OnClientDisconnect(int client)
@@ -387,6 +496,8 @@ public void OnClientDisconnect(int client)
     ClearWatchState(client, true);
     ClearSavedProtectedState(client);
     ClearMemberTkGuardState(client);
+    ClearFireExposure(client);
+    ClearRecentFriendlyFireAttribution(client);
     g_ePendingPunishCause[client] = PunishCause_None;
     g_iPendingPunishVictimUserId[client] = 0;
     g_fNextHealAuditAt[client] = 0.0;
@@ -394,6 +505,8 @@ public void OnClientDisconnect(int client)
     ClearPinnedRescueState(client);
     g_fRescueFriendlyFireUntil[client] = 0.0;
     ClearClientHazardTracking(client);
+    g_bRecentKillCheckPending[client] = false;
+    g_iRecentHumanKillTime[client] = 0;
 }
 
 public void OnEntityCreated(int entity, const char[] classname)
@@ -445,6 +558,8 @@ public void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
         ClearWatchState(client, true);
         ClearSavedProtectedState(client);
         ClearMemberTkGuardState(client);
+        ClearFireExposure(client);
+        ClearRecentFriendlyFireAttribution(client);
         g_bBoomed[client] = false;
         ClearPinnedRescueState(client);
         g_fRescueFriendlyFireUntil[client] = 0.0;
@@ -462,9 +577,10 @@ public void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
     RbsFfLog("Round ended: event=\"%s\" map=\"%s\".", name, mapName);
 
     g_bRoundEnded = true;
-
     for (int client = 1; client <= MaxClients; client++)
     {
+        ClearFireExposure(client);
+        ClearRecentFriendlyFireAttribution(client);
         g_bBoomed[client] = false;
         ClearPinnedRescueState(client);
         g_fRescueFriendlyFireUntil[client] = 0.0;
@@ -480,7 +596,6 @@ public void Event_MapChange(Event event, const char[] name, bool dontBroadcast)
     GetCurrentMap(mapName, sizeof(mapName));
 
     g_bRoundEnded = true;
-
     for (int client = 1; client <= MaxClients; client++)
     {
         ClearWatchState(client, true);
@@ -614,12 +729,43 @@ public void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast
     int victim = GetClientOfUserId(event.GetInt("userid"));
     int attacker = GetClientOfUserId(event.GetInt("attacker"));
 
+    // Permanent FF ledger marker. Only real human Survivor vs real human Survivor
+    // kills count; bots, AFK bot bodies and self-kills are excluded.
+    if (IsActiveHumanSurvivor(attacker) && IsActiveHumanSurvivor(victim) && attacker != victim)
+    {
+        RecordFriendlyFireEvent(attacker, victim, "kill", 0.0);
+        g_iRecentHumanKillTime[attacker] = GetTime();
+    }
+
+    bool rankEligible = false;
+    bool wasFire = false;
+    bool confirmedFriendlyFire = GetRecentFriendlyFireAttribution(victim, attacker, rankEligible, wasFire);
+
+    if (confirmedFriendlyFire && rankEligible)
+    {
+        ApplyRankPayoutReduction(attacker, FF_KILL_PAYOUT_REDUCTION, false, "confirmed_friendly_fire_kill");
+    }
+    else if (confirmedFriendlyFire && wasFire)
+    {
+        char attackerDetails[512];
+        char victimDetails[512];
+        GetClientAuditDetails(attacker, attackerDetails, sizeof(attackerDetails));
+        GetClientAuditDetails(victim, victimDetails, sizeof(victimDetails));
+        RbsFfLog(
+            "Fire death kept Rank-neutral: attacker={%s} victim={%s} kill_reduction=no immediate=no.",
+            attackerDetails,
+            victimDetails
+        );
+    }
+
     if (victim > 0 && victim <= MaxClients)
     {
         g_bBoomed[victim] = false;
         ClearPinnedRescueState(victim);
         g_fRescueFriendlyFireUntil[victim] = 0.0;
         ClearPinnedVictimsForSpecial(victim, "dominator_death");
+        ClearFireExposure(victim);
+        ClearRecentFriendlyFireAttribution(victim);
     }
 
     LogPlayerDeathAudit(event, victim, attacker);
@@ -646,9 +792,9 @@ public void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast
         MarkOwnCharacterForRestore(victim, "death_during_punish_window");
     }
 
-    if (IsBotSurvivor(victim) && IsActiveHumanSurvivor(attacker) && g_bWatching[attacker])
+    if (IsBotSurvivor(victim) && IsMemberSurvivorBody(victim) && IsActiveHumanSurvivor(attacker) && g_bWatching[attacker])
     {
-        MarkBotForRestore(attacker, victim, "bot_killed_by_watched_attacker");
+        MarkBotForRestore(attacker, victim, "claimed_bot_killed_by_watched_attacker");
     }
 }
 
@@ -657,11 +803,40 @@ public void Event_PlayerIncapacitated(Event event, const char[] name, bool dontB
     int victim = GetClientOfUserId(event.GetInt("userid"));
     int attacker = GetClientOfUserId(event.GetInt("attacker"));
 
+    bool rankEligible = false;
+    bool wasFire = false;
+    bool confirmedFriendlyFire = GetRecentFriendlyFireAttribution(victim, attacker, rankEligible, wasFire);
+
     LogPlayerIncapacitatedAudit(event, victim, attacker);
 
-    // Ban either members or non-members if they incapacitate a real, living
-    // survivor with survivor friendly fire and then disconnect during the watch.
-    MarkAttackerForHumanIncapDisconnectBan(victim, attacker);
+    if (confirmedFriendlyFire && rankEligible)
+    {
+        ApplyRankPayoutReduction(attacker, FF_INCAP_PAYOUT_REDUCTION, false, "confirmed_friendly_fire_incapacitation");
+
+        // Only confirmed non-fire, non-reflected FF can arm the disconnect ban.
+        MarkAttackerForHumanIncapDisconnectBan(victim, attacker);
+    }
+    else if (confirmedFriendlyFire && wasFire)
+    {
+        char attackerDetails[512];
+        char victimDetails[512];
+        GetClientAuditDetails(attacker, attackerDetails, sizeof(attackerDetails));
+        GetClientAuditDetails(victim, victimDetails, sizeof(victimDetails));
+        RbsFfLog(
+            "Fire incapacitation kept Rank-neutral: attacker={%s} victim={%s} incap_reduction=no immediate=no disconnect_ban_armed=no.",
+            attackerDetails,
+            victimDetails
+        );
+    }
+
+    // Permanent FF ledger marker + high-confidence griefer check. A real-human
+    // incap is recorded, then the attacker's shared gamesdb history is checked
+    // for any real-human FF kill in the previous 20 minutes.
+    if (IsActiveHumanSurvivor(attacker) && IsActiveHumanSurvivor(victim) && attacker != victim)
+    {
+        RecordFriendlyFireEvent(attacker, victim, "incap", 0.0);
+        CheckRecentKillForHumanIncap(attacker, victim);
+    }
 
     if (IsProtectedVictim(victim, attacker))
     {
@@ -685,12 +860,41 @@ public void Event_PlayerIncapacitated(Event event, const char[] name, bool dontB
         MarkOwnCharacterForRestore(victim, "incapacitated_during_punish_window");
     }
 
-    if (IsBotSurvivor(victim) && IsActiveHumanSurvivor(attacker) && g_bWatching[attacker])
+    if (IsBotSurvivor(victim) && IsMemberSurvivorBody(victim) && IsActiveHumanSurvivor(attacker) && g_bWatching[attacker])
     {
-        MarkBotForRestore(attacker, victim, "bot_incapacitated_by_watched_attacker");
+        MarkBotForRestore(attacker, victim, "claimed_bot_incapacitated_by_watched_attacker");
     }
 }
 
+/*
+ * FF RELATIONSHIP ORDER
+ *
+ * Universal override:
+ *   Survivor FF while attacker/victim is boomed, dominated/pinned or in the
+ *   post-rescue grace state -> block original damage, no reflection, no Rank.
+ *
+ * Rank-neutral sources:
+ *   Reflected punishment and self-inflicted damage never create Rank penalties.
+ *
+ * Victim identity:
+ *   MEMBER = active human member OR that member's AFK replacement bot.
+ *   UNPROTECTED = normal bot, active non-member, or AFK non-member bot.
+ *
+ * Relationship matrix after universal overrides:
+ *   member attacker    -> unprotected victim : allow, no reflection, no Rank
+ *   non-member/bot     -> unprotected victim : allow, no reflection, no Rank
+ *   non-member/bot     -> member victim      : reflect, no Rank
+ *   member attacker    -> member victim      : member FF rules
+ *
+ * Member FF rules:
+ *   fire               -> dedicated fire system, always Rank-neutral
+ *   non-fire indirect  -> block without reflection/Rank
+ *   bullet/melee direct-> grace hit may damage + Rank; guarded hit reflects
+ *   other direct damage-> allow, Rank-neutral
+ *
+ * Membership follows the responsible human. Going AFK does not turn a member
+ * into a non-member and does not move the grace counters onto the bot slot.
+ */
 public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &damage, int &damagetype, int &weapon, float damageForce[3], float damagePosition[3])
 {
     TrackWatchedFallDamage(victim, damage, damagetype);
@@ -705,12 +909,14 @@ public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &dam
         return Plugin_Continue;
     }
 
-    // Reflected punishment is deliberately applied as self-damage. It must not
-    // be mistaken for unintentional splash and blocked by the aim gate below.
+    // FILTER 1: reflected punishment is deliberately applied as self-damage.
+    // It is already the punishment, so it must never create a new FF incident,
+    // payout reduction, immediate Rank reduction or secondary reflection.
     if (victim == attacker
         && g_ePendingPunishCause[victim] == PunishCause_ReflectedFriendlyFire
         && GetGameTime() <= g_fPendingPunishUntil[victim])
     {
+        ClearRecentFriendlyFireAttribution(victim);
         InvalidateProtectedStateForAllowedDamage(
             victim,
             attacker,
@@ -723,26 +929,126 @@ public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &dam
         return Plugin_Continue;
     }
 
-    // Resolve the responsible Survivor before applying any friendly-fire rule.
-    // Direct weapon hits already report the Survivor as attacker; Molotovs,
-    // gas cans, propane tanks and projectile effects use the tracked owner.
+    // Resolve the Survivor body responsible for indirect hazards. Membership is
+    // resolved separately from this body so an AFK member bot still belongs to
+    // the same human member identity.
     int reportedAttacker = attacker;
     int intentAttacker = ResolveSurvivorHazardOwner(attacker, inflictor, weapon);
     bool knownHazardSource = IsKnownHazardDamageSource(reportedAttacker, inflictor, weapon);
 
-    // The engine may report a Survivor as their own attacker for close-range
-    // splash. Treat that as unintentional too. Fall damage is the only explicit
-    // self-attribution exception because it belongs to the existing fall-watch
-    // system and is not Survivor friendly fire.
-    bool requiresIntentCheck = intentAttacker > 0
-        && (intentAttacker != victim || (damagetype & DMG_FALL) == 0);
-
-    if (requiresIntentCheck)
+    // FILTER 2: self-inflicted damage is never friendly fire and never affects
+    // Rank. This includes a Survivor's own Molotov, gas can or other tracked
+    // hazard. Let the game apply the damage normally.
+    if (intentAttacker > 0 && intentAttacker == victim)
     {
-        // Vocal Text Glow uses GetClientAimTarget for its exact crosshair target.
-        // Friendly-fire intent deliberately uses only that exact test and not the
-        // forgiving hull fallback: splash, fire, spread and wall shots are ignored.
-        if (!IsAttackerDirectlyLookingAtVictim(intentAttacker, victim))
+        ClearRecentFriendlyFireAttribution(victim);
+        InvalidateProtectedStateForAllowedDamage(
+            victim,
+            reportedAttacker,
+            inflictor,
+            weapon,
+            damage,
+            damagetype,
+            "self_damage_allowed_rank_neutral"
+        );
+        return Plugin_Continue;
+    }
+
+    bool hasSurvivorPerpetrator = IsSurvivor(intentAttacker) && intentAttacker != victim;
+
+    // FILTER 3: bile and domination/rescue states override every membership,
+    // bot and reflection relationship. If either Survivor body is in one of
+    // these FF-safe states, the original damage is blocked with no reflection,
+    // watch or Rank consequence.
+    if (hasSurvivorPerpetrator)
+    {
+        bool attackerBoomed = g_bBoomed[intentAttacker];
+        bool victimBoomed = g_bBoomed[victim];
+
+        char attackerRescueProtection[32];
+        char victimRescueProtection[32];
+        strcopy(attackerRescueProtection, sizeof(attackerRescueProtection), "none");
+        strcopy(victimRescueProtection, sizeof(victimRescueProtection), "none");
+
+        bool attackerRescueProtected = GetRescueFriendlyFireProtection(
+            intentAttacker,
+            attackerRescueProtection,
+            sizeof(attackerRescueProtection)
+        );
+        bool victimRescueProtected = GetRescueFriendlyFireProtection(
+            victim,
+            victimRescueProtection,
+            sizeof(victimRescueProtection)
+        );
+
+        if (attackerBoomed || victimBoomed || attackerRescueProtected || victimRescueProtected)
+        {
+            ClearFireExposure(victim);
+            ClearRecentFriendlyFireAttribution(victim);
+
+            bool clearedProtectedSnapshot = g_bSavedProtectedState[victim];
+            ClearSavedProtectedState(victim);
+
+            char attackerDetails[512];
+            char victimDetails[512];
+            char damageSource[96];
+            GetClientAuditDetails(intentAttacker, attackerDetails, sizeof(attackerDetails));
+            GetClientAuditDetails(victim, victimDetails, sizeof(victimDetails));
+            GetDamageSourceName(intentAttacker, inflictor, weapon, damageSource, sizeof(damageSource));
+
+            RbsFfLog(
+                "Universal FF immunity blocked damage: attacker={%s} victim={%s} attacker_boomed=%s victim_boomed=%s attacker_rescue=%s attacker_rescue_reason=\"%s\" victim_rescue=%s victim_rescue_reason=\"%s\" damage=%.1f damage_type=%d source=\"%s\" original_damage_blocked=yes reflected_damage=no watch_started=no rank_reduction=no stale_ff_snapshot_cleared=%s.",
+                attackerDetails,
+                victimDetails,
+                BOOL_TEXT(attackerBoomed),
+                BOOL_TEXT(victimBoomed),
+                BOOL_TEXT(attackerRescueProtected),
+                attackerRescueProtection,
+                BOOL_TEXT(victimRescueProtected),
+                victimRescueProtection,
+                damage,
+                damagetype,
+                damageSource,
+                BOOL_TEXT(clearedProtectedSnapshot)
+            );
+
+            damage = 0.0;
+            return Plugin_Handled;
+        }
+    }
+
+    // FILTER 4: only a member's current Survivor body is protected. This means
+    // an active member or that member's AFK replacement bot. Every other
+    // Survivor victim is intentionally treated like disposable AI: normal bot,
+    // active non-member, or AFK bot owned by a non-member.
+    int victimMember = GetMemberControllerOfSurvivor(victim);
+    if (victimMember <= 0)
+    {
+        ClearFireExposure(victim);
+        ClearRecentFriendlyFireAttribution(victim);
+        RecordAllowedFriendlyFireDamage(victim, intentAttacker, inflictor, weapon, damage, damagetype);
+        InvalidateProtectedStateForAllowedDamage(
+            victim,
+            intentAttacker > 0 ? intentAttacker : reportedAttacker,
+            inflictor,
+            weapon,
+            damage,
+            damagetype,
+            "unprotected_non_member_or_bot_victim_damage_allowed"
+        );
+        return Plugin_Continue;
+    }
+
+    // From this point onward the victim is a protected member body.
+
+    // Damage without a responsible Survivor is not member-vs-member FF.
+    // Preserve the existing unknown-hazard safety block; infected, world and
+    // other legitimate damage remain allowed.
+    if (!hasSurvivorPerpetrator)
+    {
+        ClearRecentFriendlyFireAttribution(victim);
+
+        if (intentAttacker == 0 && knownHazardSource && !IsFireDamage(damagetype))
         {
             return BlockUnintentionalSurvivorDamage(
                 victim,
@@ -751,110 +1057,27 @@ public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &dam
                 weapon,
                 damage,
                 damagetype,
-                intentAttacker,
-                "responsible_survivor_not_aiming_at_victim"
+                0,
+                "hazard_without_survivor_perpetrator"
             );
         }
 
-        // Route tracked indirect ownership through the existing RBS FF rules.
-        // This is a local attribution change for reflection, watch and audit logic.
-        attacker = intentAttacker;
-    }
-    else if (intentAttacker == 0 && knownHazardSource)
-    {
-        // A known fire/explosion/projectile source without a Survivor owner has
-        // no perpetrator who can be directly aiming at the victim.
-        return BlockUnintentionalSurvivorDamage(
+        InvalidateProtectedStateForAllowedDamage(
             victim,
             reportedAttacker,
             inflictor,
             weapon,
             damage,
             damagetype,
-            0,
-            "hazard_without_survivor_perpetrator"
-        );
-    }
-
-    // A protected snapshot is only allowed to repair side effects from a hit
-    // that this plugin blocks. Real infected, self and world damage must take
-    // precedence, otherwise an incap shortly after friendly fire can be
-    // mistaken for reflected-damage fallout and automatically undone.
-    if (!IsActiveHumanSurvivor(attacker) || victim == attacker)
-    {
-        InvalidateProtectedStateForAllowedDamage(
-            victim,
-            attacker,
-            inflictor,
-            weapon,
-            damage,
-            damagetype,
-            "infected_self_or_world_damage"
+            "infected_or_world_damage_to_member_allowed"
         );
         return Plugin_Continue;
     }
 
-    bool attackerBoomed = g_bBoomed[attacker];
-    bool victimBoomed = g_bBoomed[victim];
+    attacker = intentAttacker;
 
-    // Boomer bile is a two-way friendly-fire exemption. A blinded Survivor
-    // cannot hurt teammates, and teammates can shoot through the covered
-    // Survivor while rescuing them without causing direct or reflected damage.
-    if (attackerBoomed || victimBoomed)
-    {
-        bool clearedProtectedSnapshot = g_bSavedProtectedState[victim];
-        ClearSavedProtectedState(victim);
-
-        char attackerDetails[512];
-        char victimDetails[512];
-        char damageSource[96];
-        GetClientAuditDetails(attacker, attackerDetails, sizeof(attackerDetails));
-        GetClientAuditDetails(victim, victimDetails, sizeof(victimDetails));
-        GetDamageSourceName(attacker, inflictor, weapon, damageSource, sizeof(damageSource));
-
-        RbsFfLog(
-            "Bile friendly fire blocked: attacker={%s} victim={%s} attacker_boomed=%s victim_boomed=%s damage=%.1f damage_type=%d source=\"%s\" original_damage_blocked=yes reflected_damage=no watch_started=no punishment=no stale_ff_snapshot_cleared=%s.",
-            attackerDetails,
-            victimDetails,
-            BOOL_TEXT(attackerBoomed),
-            BOOL_TEXT(victimBoomed),
-            damage,
-            damagetype,
-            damageSource,
-            BOOL_TEXT(clearedProtectedSnapshot)
-        );
-
-        damage = 0.0;
-        return Plugin_Handled;
-    }
-
-    char rescueProtection[32];
-    if (GetRescueFriendlyFireProtection(victim, rescueProtection, sizeof(rescueProtection)))
-    {
-        char attackerDetails[512];
-        char victimDetails[512];
-        char damageSource[96];
-        GetClientAuditDetails(attacker, attackerDetails, sizeof(attackerDetails));
-        GetClientAuditDetails(victim, victimDetails, sizeof(victimDetails));
-        GetDamageSourceName(attacker, inflictor, weapon, damageSource, sizeof(damageSource));
-
-        RbsFfLog(
-            "Rescue friendly fire blocked: attacker={%s} victim={%s} protection=\"%s\" damage=%.1f damage_type=%d source=\"%s\" original_damage_blocked=yes reflected_damage=no watch_started=no.",
-            attackerDetails,
-            victimDetails,
-            rescueProtection,
-            damage,
-            damagetype,
-            damageSource
-        );
-
-        damage = 0.0;
-        return Plugin_Handled;
-    }
-
-    bool attackerIsGroupMember = RBSPData_IsMember(attacker);
-    bool victimIsAfkGroupMemberBot = IsAfkGroupMemberBot(victim);
-    bool victimIsProtectedGroupMember = (!IsFakeClient(victim) && RBSPData_IsMember(victim)) || victimIsAfkGroupMemberBot;
+    int attackerMember = GetMemberControllerOfSurvivor(attacker);
+    bool attackerIsMember = attackerMember > 0;
     bool bulletOrMeleeDamage = IsBulletOrMeleeDamage(attacker, inflictor, weapon, damagetype);
 
     char attackerDetails[512];
@@ -864,23 +1087,27 @@ public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &dam
     GetClientAuditDetails(victim, victimDetails, sizeof(victimDetails));
     GetDamageSourceName(attacker, inflictor, weapon, damageSource, sizeof(damageSource));
 
-    // A non-member may never damage a group member or a group member's AFK bot.
-    // This protection intentionally runs before the bullet/melee filter so fire,
-    // blast and any other player-attributed survivor damage are also reflected.
-    if (!attackerIsGroupMember && victimIsProtectedGroupMember)
+    // FILTER 5: non-members (including ordinary bots and AFK non-member bots)
+    // may never damage a member body. Reflect the hit unconditionally. Reflection
+    // itself is the punishment, so no Rank payout/immediate penalty is generated.
+    if (!attackerIsMember)
     {
-        StartWatch(attacker, "non_member_attacked_group_member");
+        ClearFireExposure(victim);
+        ClearRecentFriendlyFireAttribution(victim);
+
+        if (IsActiveHumanSurvivor(attacker))
+        {
+            StartWatch(attacker, "non_member_attacked_group_member");
+        }
 
         RbsFfLog(
-            "Non-member damage to group member reflected unconditionally: attacker={%s} victim={%s} damage=%.1f damage_type=%d source=\"%s\" bullet_or_melee=%s afk_member_bot=%s original_damage_blocked=yes watch_seconds=%.1f.",
+            "Non-member/bot damage to member reflected: attacker={%s} victim={%s} damage=%.1f damage_type=%d source=\"%s\" bullet_or_melee=%s original_damage_blocked=yes rank_reduction=no.",
             attackerDetails,
             victimDetails,
             damage,
             damagetype,
             damageSource,
-            BOOL_TEXT(bulletOrMeleeDamage),
-            BOOL_TEXT(victimIsAfkGroupMemberBot),
-            WATCH_SECONDS
+            BOOL_TEXT(bulletOrMeleeDamage)
         );
 
         SaveProtectedVictimState(victim, attacker);
@@ -890,8 +1117,47 @@ public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &dam
         return Plugin_Handled;
     }
 
+    // FILTER 6: member-to-member fire keeps its dedicated escape/reaction
+    // system and remains completely Rank-neutral. Non-member victims never
+    // reach this handler because they were allowed above.
+    if (IsFireDamage(damagetype))
+    {
+        return HandleSurvivorOwnedFireDamage(
+            victim,
+            attacker,
+            inflictor,
+            weapon,
+            damage,
+            damagetype,
+            damageForce,
+            damagePosition
+        );
+    }
+
+    // FILTER 7: refined member-to-member intent handling. Only direct non-fire
+    // FF proceeds to grace/reflection. Splash, spread and wall hits are blocked
+    // without reflection or Rank punishment.
+    if (!IsAttackerDirectlyLookingAtVictim(attacker, victim))
+    {
+        ClearRecentFriendlyFireAttribution(victim);
+        return BlockUnintentionalSurvivorDamage(
+            victim,
+            reportedAttacker,
+            inflictor,
+            weapon,
+            damage,
+            damagetype,
+            attacker,
+            "member_survivor_not_aiming_at_member_victim"
+        );
+    }
+
+    // FILTER 8: only bullet/melee member-to-member FF participates in the grace
+    // system and Rank punishment. Other allowed direct damage stays Rank-neutral.
     if (!bulletOrMeleeDamage)
     {
+        RecordAllowedFriendlyFireDamage(victim, attacker, inflictor, weapon, damage, damagetype);
+        RecordRecentFriendlyFireAttribution(victim, attacker, false, false);
         InvalidateProtectedStateForAllowedDamage(
             victim,
             attacker,
@@ -899,90 +1165,39 @@ public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &dam
             weapon,
             damage,
             damagetype,
-            "human_survivor_non_bullet_non_melee_damage_allowed"
+            "member_non_bullet_non_melee_damage_allowed_rank_neutral"
         );
         return Plugin_Continue;
     }
 
-    if (attackerIsGroupMember)
+    // Grace counters belong to the human member identity, not to whichever
+    // Survivor body currently represents that member. Going AFK therefore does
+    // not reset or bypass the member's grace/reflection state.
+    if (!ShouldReflectMemberFriendlyFireDamage(attackerMember))
     {
-        if (!IsBulletDamage(damagetype) || (IsFakeClient(victim) && !victimIsAfkGroupMemberBot))
-        {
-            InvalidateProtectedStateForAllowedDamage(
-                victim,
-                attacker,
-                inflictor,
-                weapon,
-                damage,
-                damagetype,
-                "group_member_damage_allowed"
-            );
-            return Plugin_Continue;
-        }
-
-        if (!ShouldReflectMemberBulletDamage(attacker))
-        {
-            RbsFfLog(
-                "Group-member TK grace hit: attacker={%s} victim={%s} damage=%.1f damage_type=%d source=\"%s\" outcome=\"original_damage_allowed\" grace_hits=%d/%d guard_stages=%d/%d reflection_started=%s permanent_after_hit=%s reflect_window=%.1f.",
-                attackerDetails,
-                victimDetails,
-                damage,
-                damagetype,
-                damageSource,
-                g_iMemberTkGraceHitCount[attacker],
-                MEMBER_TK_GRACE_HITS,
-                g_iMemberTkGuardCount[attacker],
-                MEMBER_TK_GUARD_LIMIT,
-                BOOL_TEXT(g_fMemberTkReflectUntil[attacker] > GetGameTime() || g_iMemberTkGuardCount[attacker] >= MEMBER_TK_GUARD_LIMIT),
-                BOOL_TEXT(g_iMemberTkGuardCount[attacker] >= MEMBER_TK_GUARD_LIMIT),
-                MEMBER_TK_REFLECT_SECONDS
-            );
-            InvalidateProtectedStateForAllowedDamage(
-                victim,
-                attacker,
-                inflictor,
-                weapon,
-                damage,
-                damagetype,
-                "group_member_grace_hit_allowed"
-            );
-            return Plugin_Continue;
-        }
+        char memberDetails[512];
+        GetClientAuditDetails(attackerMember, memberDetails, sizeof(memberDetails));
 
         RbsFfLog(
-            "Group-member TK reflected: attacker={%s} victim={%s} damage=%.1f damage_type=%d source=\"%s\" original_damage_blocked=yes grace_hits=%d/%d guard_stages=%d/%d permanent_reflection=%s reflect_remaining=%.1f.",
+            "Member TK grace hit: attacker_body={%s} member_identity={%s} victim={%s} damage=%.1f damage_type=%d source=\"%s\" outcome=\"original_damage_allowed\" grace_hits=%d/%d guard_stages=%d/%d reflection_started=%s permanent_after_hit=%s reflect_window=%.1f rank_reduction=yes immediate=yes.",
             attackerDetails,
+            memberDetails,
             victimDetails,
             damage,
             damagetype,
             damageSource,
-            g_iMemberTkGraceHitCount[attacker],
+            g_iMemberTkGraceHitCount[attackerMember],
             MEMBER_TK_GRACE_HITS,
-            g_iMemberTkGuardCount[attacker],
+            g_iMemberTkGuardCount[attackerMember],
             MEMBER_TK_GUARD_LIMIT,
-            BOOL_TEXT(g_iMemberTkGuardCount[attacker] >= MEMBER_TK_GUARD_LIMIT),
-            GetMemberTkReflectRemaining(attacker)
+            BOOL_TEXT(g_fMemberTkReflectUntil[attackerMember] > GetGameTime() || g_iMemberTkGuardCount[attackerMember] >= MEMBER_TK_GUARD_LIMIT),
+            BOOL_TEXT(g_iMemberTkGuardCount[attackerMember] >= MEMBER_TK_GUARD_LIMIT),
+            MEMBER_TK_REFLECT_SECONDS
         );
 
-        SaveProtectedVictimState(victim, attacker);
-        ReverseDamageToAttacker(attacker, victim, inflictor, damage, damagetype, weapon, damageForce, damagePosition);
-
-        damage = 0.0;
-        return Plugin_Handled;
-    }
-
-    StartWatch(attacker, "non_member_friendly_fire");
-
-    if (IsFakeClient(victim) && !victimIsAfkGroupMemberBot)
-    {
-        RbsFfLog(
-            "Non-member TK against unclaimed bot: attacker={%s} victim={%s} damage=%.1f damage_type=%d source=\"%s\" outcome=\"damage_allowed_watch_started_or_extended\".",
-            attackerDetails,
-            victimDetails,
-            damage,
-            damagetype,
-            damageSource
-        );
+        RecordAllowedFriendlyFireDamage(victim, attacker, inflictor, weapon, damage, damagetype);
+        RecordRecentFriendlyFireAttribution(victim, attacker, true, false);
+        ApplyRankPayoutReduction(attacker, FF_DAMAGE_PAYOUT_REDUCTION, true, "member_grace_hit");
         InvalidateProtectedStateForAllowedDamage(
             victim,
             attacker,
@@ -990,19 +1205,30 @@ public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &dam
             weapon,
             damage,
             damagetype,
-            "non_member_damage_to_unclaimed_bot_allowed"
+            "member_grace_hit_allowed"
         );
         return Plugin_Continue;
     }
 
+    ClearRecentFriendlyFireAttribution(victim);
+
+    char memberDetails[512];
+    GetClientAuditDetails(attackerMember, memberDetails, sizeof(memberDetails));
+
     RbsFfLog(
-        "Non-member TK reflected: attacker={%s} victim={%s} damage=%.1f damage_type=%d source=\"%s\" original_damage_blocked=yes watch_seconds=%.1f.",
+        "Member TK reflected: attacker_body={%s} member_identity={%s} victim={%s} damage=%.1f damage_type=%d source=\"%s\" original_damage_blocked=yes grace_hits=%d/%d guard_stages=%d/%d permanent_reflection=%s reflect_remaining=%.1f rank_reduction=no.",
         attackerDetails,
+        memberDetails,
         victimDetails,
         damage,
         damagetype,
         damageSource,
-        WATCH_SECONDS
+        g_iMemberTkGraceHitCount[attackerMember],
+        MEMBER_TK_GRACE_HITS,
+        g_iMemberTkGuardCount[attackerMember],
+        MEMBER_TK_GUARD_LIMIT,
+        BOOL_TEXT(g_iMemberTkGuardCount[attackerMember] >= MEMBER_TK_GUARD_LIMIT),
+        GetMemberTkReflectRemaining(attackerMember)
     );
 
     SaveProtectedVictimState(victim, attacker);
@@ -1010,6 +1236,436 @@ public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &dam
 
     damage = 0.0;
     return Plugin_Handled;
+}
+
+Action HandleSurvivorOwnedFireDamage(
+    int victim,
+    int attacker,
+    int inflictor,
+    int weapon,
+    float &damage,
+    int damagetype,
+    float damageForce[3],
+    float damagePosition[3]
+)
+{
+    float now = GetGameTime();
+    int attackerUserId = GetClientUserId(attacker);
+
+    bool newExposure = g_eFireExposureState[victim] == FireExposure_None
+        || g_iFireExposureOwnerUserId[victim] != attackerUserId
+        || g_fFireLastHitAt[victim] <= 0.0
+        || now - g_fFireLastHitAt[victim] > FIRE_EXPOSURE_RESET_SECONDS;
+
+    if (newExposure)
+    {
+        StartFireExposure(victim, attacker, inflictor, weapon, now);
+    }
+
+    g_fFireLastHitAt[victim] = now;
+
+    if (g_eFireExposureState[victim] == FireExposure_IncappedAtFirstHit)
+    {
+        ClearRecentFriendlyFireAttribution(victim);
+        ReverseDamageToAttacker(attacker, victim, inflictor, damage, damagetype, weapon, damageForce, damagePosition);
+        damage = 0.0;
+        return Plugin_Handled;
+    }
+
+    if (g_eFireExposureState[victim] == FireExposure_SelfResponsible)
+    {
+        RecordAllowedFriendlyFireDamage(victim, attacker, inflictor, weapon, damage, damagetype);
+        RecordRecentFriendlyFireAttribution(victim, attacker, false, true);
+        InvalidateProtectedStateForAllowedDamage(
+            victim,
+            attacker,
+            inflictor,
+            weapon,
+            damage,
+            damagetype,
+            "fire_self_responsible_damage_allowed"
+        );
+        return Plugin_Continue;
+    }
+
+    // The first half-second is neutral reaction time. The victim takes no fire
+    // damage and the owner receives no reflection or Rank punishment.
+    if (now < g_fFireNextCheckAt[victim])
+    {
+        ClearRecentFriendlyFireAttribution(victim);
+        damage = 0.0;
+        return Plugin_Handled;
+    }
+
+    float currentPosition[3];
+    GetClientAbsOrigin(victim, currentPosition);
+
+    // If the first callback could not identify the fire center, try once more.
+    // Establishing the center starts a fresh checkpoint instead of guessing.
+    if (g_fFireCheckpointRadius[victim] < 0.0)
+    {
+        float center[3];
+        if (GetFireDamageCenter(attacker, inflictor, weapon, center))
+        {
+            CopyVector3(center, g_vFireCenter[victim]);
+            CopyVector3(currentPosition, g_vFireCheckpointPosition[victim]);
+            g_fFireCheckpointRadius[victim] = GetHorizontalDistance(currentPosition, center);
+            g_fFireCheckpointAt[victim] = now;
+            g_fFireNextCheckAt[victim] = now + FIRE_ESCAPE_CHECK_SECONDS;
+
+            ClearRecentFriendlyFireAttribution(victim);
+            damage = 0.0;
+            return Plugin_Handled;
+        }
+
+        // No reliable center means we cannot prove the player is escaping.
+        // End protection after the reaction window rather than inventing intent.
+        SetFireExposureSelfResponsible(victim, attacker, "fire_center_unavailable_after_reaction");
+        RecordAllowedFriendlyFireDamage(victim, attacker, inflictor, weapon, damage, damagetype);
+        RecordRecentFriendlyFireAttribution(victim, attacker, false, true);
+        InvalidateProtectedStateForAllowedDamage(
+            victim,
+            attacker,
+            inflictor,
+            weapon,
+            damage,
+            damagetype,
+            "fire_center_unavailable_damage_allowed"
+        );
+        return Plugin_Continue;
+    }
+
+    float elapsed = now - g_fFireCheckpointAt[victim];
+    if (elapsed <= 0.0)
+    {
+        elapsed = FIRE_ESCAPE_CHECK_SECONDS;
+    }
+
+    float moved = GetHorizontalDistance(currentPosition, g_vFireCheckpointPosition[victim]);
+    float speed = moved / elapsed;
+    float radius = GetHorizontalDistance(currentPosition, g_vFireCenter[victim]);
+    float progress = radius - g_fFireCheckpointRadius[victim];
+
+    if (speed >= FIRE_ESCAPE_MIN_SPEED && progress >= FIRE_ESCAPE_MIN_PROGRESS)
+    {
+        CopyVector3(currentPosition, g_vFireCheckpointPosition[victim]);
+        g_fFireCheckpointRadius[victim] = radius;
+        g_fFireCheckpointAt[victim] = now;
+        g_fFireNextCheckAt[victim] = now + FIRE_ESCAPE_CHECK_SECONDS;
+
+        ClearRecentFriendlyFireAttribution(victim);
+        damage = 0.0;
+        return Plugin_Handled;
+    }
+
+    char attackerDetails[512];
+    char victimDetails[512];
+    GetClientAuditDetails(attacker, attackerDetails, sizeof(attackerDetails));
+    GetClientAuditDetails(victim, victimDetails, sizeof(victimDetails));
+    RbsFfLog(
+        "Fire escape protection failed: attacker={%s} victim={%s} speed=%.1f min_speed=%.1f radial_progress=%.1f min_progress=%.1f previous_radius=%.1f current_radius=%.1f outcome=\"victim_burns_until_exposure_resets\" rank_reduction=no.",
+        attackerDetails,
+        victimDetails,
+        speed,
+        FIRE_ESCAPE_MIN_SPEED,
+        progress,
+        FIRE_ESCAPE_MIN_PROGRESS,
+        g_fFireCheckpointRadius[victim],
+        radius
+    );
+
+    SetFireExposureSelfResponsible(victim, attacker, "escape_check_failed");
+    RecordAllowedFriendlyFireDamage(victim, attacker, inflictor, weapon, damage, damagetype);
+    RecordRecentFriendlyFireAttribution(victim, attacker, false, true);
+    InvalidateProtectedStateForAllowedDamage(
+        victim,
+        attacker,
+        inflictor,
+        weapon,
+        damage,
+        damagetype,
+        "fire_escape_check_failed_damage_allowed"
+    );
+    return Plugin_Continue;
+}
+
+void StartFireExposure(int victim, int attacker, int inflictor, int weapon, float now)
+{
+    ClearFireExposure(victim);
+
+    g_iFireExposureOwnerUserId[victim] = GetClientUserId(attacker);
+    g_fFireLastHitAt[victim] = now;
+
+    float victimPosition[3];
+    GetClientAbsOrigin(victim, victimPosition);
+    CopyVector3(victimPosition, g_vFireCheckpointPosition[victim]);
+    g_fFireCheckpointAt[victim] = now;
+    g_fFireNextCheckAt[victim] = now + FIRE_REACTION_SECONDS;
+
+    float center[3];
+    bool hasCenter = GetFireDamageCenter(attacker, inflictor, weapon, center);
+    if (hasCenter)
+    {
+        CopyVector3(center, g_vFireCenter[victim]);
+        g_fFireCheckpointRadius[victim] = GetHorizontalDistance(victimPosition, center);
+    }
+
+    bool incappedAtFirstHit = IsIncapacitated(victim);
+    g_eFireExposureState[victim] = incappedAtFirstHit
+        ? FireExposure_IncappedAtFirstHit
+        : FireExposure_Escaping;
+
+    char attackerDetails[512];
+    char victimDetails[512];
+    GetClientAuditDetails(attacker, attackerDetails, sizeof(attackerDetails));
+    GetClientAuditDetails(victim, victimDetails, sizeof(victimDetails));
+    RbsFfLog(
+        "Fire exposure started: attacker={%s} victim={%s} victim_incapped_on_first_hit=%s center_known=%s initial_radius=%.1f reaction_window=%.1f member_rules=no rank_reduction=no policy=\"%s\".",
+        attackerDetails,
+        victimDetails,
+        BOOL_TEXT(incappedAtFirstHit),
+        BOOL_TEXT(hasCenter),
+        g_fFireCheckpointRadius[victim],
+        FIRE_REACTION_SECONDS,
+        incappedAtFirstHit ? "reflect_while_exposed" : "escape_or_burn"
+    );
+}
+
+void SetFireExposureSelfResponsible(int victim, int attacker, const char[] reason)
+{
+    if (victim <= 0 || victim > MaxClients)
+    {
+        return;
+    }
+
+    g_eFireExposureState[victim] = FireExposure_SelfResponsible;
+
+    char attackerDetails[512];
+    char victimDetails[512];
+    GetClientAuditDetails(attacker, attackerDetails, sizeof(attackerDetails));
+    GetClientAuditDetails(victim, victimDetails, sizeof(victimDetails));
+    RbsFfLog(
+        "Fire exposure locked self-responsible: attacker={%s} victim={%s} reason=\"%s\" reacquire_protection=no reset_after_no_fire=%.1f rank_reduction=no.",
+        attackerDetails,
+        victimDetails,
+        reason,
+        FIRE_EXPOSURE_RESET_SECONDS
+    );
+}
+
+bool GetFireDamageCenter(int attacker, int inflictor, int weapon, float center[3])
+{
+    int candidates[2];
+    candidates[0] = inflictor;
+    candidates[1] = weapon;
+
+    // Prefer the inferno itself because entityflame can be attached to another
+    // entity and therefore is not necessarily the stable center of the patch.
+    for (int pass = 0; pass < 2; pass++)
+    {
+        for (int i = 0; i < sizeof(candidates); i++)
+        {
+            int entity = candidates[i];
+            if (!IsHazardEntitySlot(entity) || !IsValidEntity(entity))
+            {
+                continue;
+            }
+
+            char classname[64];
+            GetEntityClassname(entity, classname, sizeof(classname));
+            bool isInferno = StrEqual(classname, "inferno", false);
+
+            if ((pass == 0 && !isInferno) || (pass == 1 && isInferno))
+            {
+                continue;
+            }
+
+            if (GetHazardEntityOrigin(entity, center))
+            {
+                return true;
+            }
+        }
+    }
+
+    if (IsSurvivor(attacker)
+        && g_fRecentFireDetonationAt[attacker] > 0.0
+        && GetGameTime() - g_fRecentFireDetonationAt[attacker] <= HAZARD_OWNER_DURATION)
+    {
+        CopyVector3(g_vRecentFireDetonationOrigin[attacker], center);
+        return true;
+    }
+
+    return false;
+}
+
+float GetHorizontalDistance(const float first[3], const float second[3])
+{
+    float dx = first[0] - second[0];
+    float dy = first[1] - second[1];
+    return SquareRoot((dx * dx) + (dy * dy));
+}
+
+void CopyVector3(const float source[3], float destination[3])
+{
+    destination[0] = source[0];
+    destination[1] = source[1];
+    destination[2] = source[2];
+}
+
+void ClearFireExposure(int client)
+{
+    if (client <= 0 || client > MaxClients)
+    {
+        return;
+    }
+
+    g_eFireExposureState[client] = FireExposure_None;
+    g_iFireExposureOwnerUserId[client] = 0;
+    g_fFireLastHitAt[client] = 0.0;
+    g_fFireNextCheckAt[client] = 0.0;
+    g_fFireCheckpointAt[client] = 0.0;
+    g_fFireCheckpointRadius[client] = -1.0;
+    g_vFireCheckpointPosition[client][0] = 0.0;
+    g_vFireCheckpointPosition[client][1] = 0.0;
+    g_vFireCheckpointPosition[client][2] = 0.0;
+    g_vFireCenter[client][0] = 0.0;
+    g_vFireCenter[client][1] = 0.0;
+    g_vFireCenter[client][2] = 0.0;
+}
+
+void RecordRecentFriendlyFireAttribution(int victim, int attacker, bool rankEligible, bool wasFire)
+{
+    if (victim <= 0 || victim > MaxClients)
+    {
+        return;
+    }
+
+    int responsibleHuman = ResolveResponsibleHumanClient(attacker);
+    int victimHuman = GetHumanControllerOfSurvivor(victim);
+
+    // Self-damage, pure bot damage and same-owner transitions are never
+    // friendly-fire Rank events. Clear stale attribution so a later incap/death
+    // cannot inherit punishment from an unrelated hit.
+    if (!IsSurvivor(attacker)
+        || attacker == victim
+        || responsibleHuman <= 0
+        || (victimHuman > 0 && responsibleHuman == victimHuman))
+    {
+        ClearRecentFriendlyFireAttribution(victim);
+        return;
+    }
+
+    // Rank accountability exists only for members attacking a member body.
+    // Keep neutral attribution if a caller explicitly wants fire/audit tracking,
+    // but never let a non-member or unprotected victim become Rank-eligible.
+    if (rankEligible
+        && (!RBSPData_IsMember(responsibleHuman)
+            || GetMemberControllerOfSurvivor(victim) <= 0))
+    {
+        rankEligible = false;
+    }
+
+    g_iRecentFfAttackerUserId[victim] = GetClientUserId(responsibleHuman);
+    g_fRecentFfDamageAt[victim] = GetGameTime();
+    g_bRecentFfRankEligible[victim] = rankEligible;
+    g_bRecentFfWasFire[victim] = wasFire;
+}
+
+void ClearRecentFriendlyFireAttribution(int victim)
+{
+    if (victim <= 0 || victim > MaxClients)
+    {
+        return;
+    }
+
+    g_iRecentFfAttackerUserId[victim] = 0;
+    g_fRecentFfDamageAt[victim] = 0.0;
+    g_bRecentFfRankEligible[victim] = false;
+    g_bRecentFfWasFire[victim] = false;
+}
+
+bool GetRecentFriendlyFireAttribution(int victim, int attacker, bool &rankEligible, bool &wasFire)
+{
+    rankEligible = false;
+    wasFire = false;
+
+    int responsibleHuman = ResolveResponsibleHumanClient(attacker);
+    int victimHuman = GetHumanControllerOfSurvivor(victim);
+
+    // Self-caused incap/death and pure-bot damage can never consume a
+    // friendly-fire attribution, even if a stale snapshot existed.
+    if (victim <= 0
+        || victim > MaxClients
+        || responsibleHuman <= 0
+        || attacker == victim
+        || (victimHuman > 0 && responsibleHuman == victimHuman))
+    {
+        return false;
+    }
+
+    if (g_iRecentFfAttackerUserId[victim] != GetClientUserId(responsibleHuman)
+        || g_fRecentFfDamageAt[victim] <= 0.0
+        || GetGameTime() - g_fRecentFfDamageAt[victim] > FF_EVENT_ATTRIBUTION_WINDOW)
+    {
+        return false;
+    }
+
+    rankEligible = g_bRecentFfRankEligible[victim];
+    wasFire = g_bRecentFfWasFire[victim];
+
+    // Defense in depth: if the responsible player is no longer a member, the
+    // event may still be logged as FF but it cannot reduce Rank.
+    if (rankEligible && !RBSPData_IsMember(responsibleHuman))
+    {
+        rankEligible = false;
+    }
+
+    return true;
+}
+
+void ApplyRankPayoutReduction(int attacker, float amount, bool immediatePunishment, const char[] reason)
+{
+    int rankClient = ResolveResponsibleHumanClient(attacker);
+
+    // Rank exists only for group members. The responsible human may currently
+    // be spectating while an AFK bot represents their Survivor body.
+    if (rankClient <= 0 || !RBSPData_IsMember(rankClient) || amount <= 0.0)
+    {
+        return;
+    }
+
+    if (GetFeatureStatus(FeatureType_Native, "RBSRank_AddPayoutReduction") != FeatureStatus_Available)
+    {
+        char attackerDetails[512];
+        char rankDetails[512];
+        GetClientAuditDetails(attacker, attackerDetails, sizeof(attackerDetails));
+        GetClientAuditDetails(rankClient, rankDetails, sizeof(rankDetails));
+        RbsFfLog(
+            "Rank payout reduction skipped: attacker_body={%s} member_identity={%s} amount=%.3f immediate=%s reason=\"%s\" native_available=no.",
+            attackerDetails,
+            rankDetails,
+            amount,
+            BOOL_TEXT(immediatePunishment),
+            reason
+        );
+        return;
+    }
+
+    bool accepted = RBSRank_AddPayoutReduction(rankClient, amount, immediatePunishment);
+
+    char attackerDetails[512];
+    char rankDetails[512];
+    GetClientAuditDetails(attacker, attackerDetails, sizeof(attackerDetails));
+    GetClientAuditDetails(rankClient, rankDetails, sizeof(rankDetails));
+    RbsFfLog(
+        "Rank payout reduction requested: attacker_body={%s} member_identity={%s} amount=%.3f immediate=%s reason=\"%s\" native_accepted=%s.",
+        attackerDetails,
+        rankDetails,
+        amount,
+        BOOL_TEXT(immediatePunishment),
+        reason,
+        BOOL_TEXT(accepted)
+    );
 }
 
 public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3], float angles[3], int &weapon)
@@ -1330,22 +1986,7 @@ void BanWatchedDisconnect(int client)
 
 void AnnounceFriendlyFireBan(int bannedClient)
 {
-    for (int recipient = 1; recipient <= MaxClients; recipient++)
-    {
-        if (!IsClientInGame(recipient) || IsFakeClient(recipient))
-        {
-            continue;
-        }
-
-        RbsFfLanguage language = GetRbsFfLanguage(recipient);
-
-        CPrintToChat(
-            recipient,
-            g_sFriendlyFireBanMessage[language],
-            g_sWatchName[bannedClient],
-            BAN_MINUTES
-        );
-    }
+    AnnounceFriendlyFireBanByName(g_sWatchName[bannedClient]);
 }
 
 RbsFfLanguage GetRbsFfLanguage(int client)
@@ -1372,38 +2013,380 @@ RbsFfLanguage GetRbsFfLanguage(int client)
 
 void SaveGroupBanToDatabase(int client)
 {
-    if (!g_bDatabaseReady || g_hDatabase == null)
+    SaveGroupBanIdentityToDatabase(g_sWatchIdentity[client], g_sWatchName[client]);
+}
+
+public void SQL_OnFriendlyFireTableReady(Handle owner, Handle hndl, const char[] error, any data)
+{
+    if (hndl == null)
     {
-        LogError("[RBS FF] Could not save group ban for %s: database is not ready.", g_sWatchName[client]);
-        RbsFfLog("Database group-ban save failed: name=\"%s\" steamid=\"%s\" reason=\"database_not_ready\".", g_sWatchName[client], g_sWatchIdentity[client]);
+        LogError("[RBS FF] Friendly-fire ledger table creation failed: %s", error);
+        RbsFfLog(
+            "Friendly-fire ledger table creation failed: table=\"%s\" error=\"%s\".",
+            FRIENDLY_FIRE_TABLE,
+            error
+        );
+        g_bFriendlyFireTableReady = false;
         return;
     }
 
-    if (StrContains(g_sWatchIdentity[client], "STEAM_", false) != 0)
+    g_bFriendlyFireTableReady = true;
+    RbsFfLog("Friendly-fire ledger ready: table=\"%s\" kill_lookback_minutes=%d.", FRIENDLY_FIRE_TABLE, FF_KILL_LOOKBACK_MINUTES);
+}
+
+public void SQL_OnFriendlyFireWriteComplete(Handle owner, Handle hndl, const char[] error, any data)
+{
+    if (hndl == null)
     {
-        LogError("[RBS FF] Could not save group ban for %s: Steam2 identity was not available.", g_sWatchName[client]);
-        RbsFfLog("Database group-ban save failed: name=\"%s\" steamid=\"%s\" reason=\"steam2_identity_unavailable\".", g_sWatchName[client], g_sWatchIdentity[client]);
+        LogError("[RBS FF] Friendly-fire ledger write failed: %s", error);
+        RbsFfLog("Friendly-fire ledger write failed: error=\"%s\".", error);
+    }
+}
+
+void RecordFriendlyFireEvent(int attacker, int victim, const char[] damageType, float damageValue)
+{
+    if (!IsActiveHumanSurvivor(attacker)
+        || !IsActiveHumanSurvivor(victim)
+        || attacker == victim)
+    {
+        return;
+    }
+
+    char attackerSteamId[64];
+    char victimSteamId[64];
+    if (!GetClientAuthId(attacker, AuthId_Steam2, attackerSteamId, sizeof(attackerSteamId), true)
+        || !GetClientAuthId(victim, AuthId_Steam2, victimSteamId, sizeof(victimSteamId), true)
+        || attackerSteamId[0] == '\0'
+        || victimSteamId[0] == '\0')
+    {
+        return;
+    }
+
+    if (!g_bDatabaseReady || g_hDatabase == null || !g_bFriendlyFireTableReady)
+    {
+        RbsFfLog(
+            "Friendly-fire ledger event skipped: attacker_steamid=\"%s\" victim_steamid=\"%s\" damage_type=\"%s\" damage=%.2f reason=\"database_not_ready\".",
+            attackerSteamId,
+            victimSteamId,
+            damageType,
+            damageValue
+        );
+        return;
+    }
+
+    char attackerName[MAX_NAME_LENGTH];
+    char victimName[MAX_NAME_LENGTH];
+    char escapedAttackerName[MAX_NAME_LENGTH * 2 + 1];
+    char escapedVictimName[MAX_NAME_LENGTH * 2 + 1];
+    char escapedAttackerSteamId[128];
+    char escapedVictimSteamId[128];
+    char escapedDamageType[96];
+    char query[1536];
+
+    GetClientName(attacker, attackerName, sizeof(attackerName));
+    GetClientName(victim, victimName, sizeof(victimName));
+
+    SQL_EscapeString(g_hDatabase, attackerName, escapedAttackerName, sizeof(escapedAttackerName));
+    SQL_EscapeString(g_hDatabase, victimName, escapedVictimName, sizeof(escapedVictimName));
+    SQL_EscapeString(g_hDatabase, attackerSteamId, escapedAttackerSteamId, sizeof(escapedAttackerSteamId));
+    SQL_EscapeString(g_hDatabase, victimSteamId, escapedVictimSteamId, sizeof(escapedVictimSteamId));
+    SQL_EscapeString(g_hDatabase, damageType, escapedDamageType, sizeof(escapedDamageType));
+
+    Format(
+        query,
+        sizeof(query),
+        "INSERT INTO `%s` (`event_time`, `attacker_name`, `attacker_steamid`, `victim_name`, `victim_steamid`, `damage_type`, `damage_value`) VALUES (CURRENT_TIMESTAMP, '%s', '%s', '%s', '%s', '%s', %.2f);",
+        FRIENDLY_FIRE_TABLE,
+        escapedAttackerName,
+        escapedAttackerSteamId,
+        escapedVictimName,
+        escapedVictimSteamId,
+        escapedDamageType,
+        damageValue
+    );
+    SQL_TQuery(g_hDatabase, SQL_OnFriendlyFireWriteComplete, query);
+}
+
+void RecordAllowedFriendlyFireDamage(int victim, int attacker, int inflictor, int weapon, float damage, int damagetype)
+{
+    if (damage <= 0.0
+        || !IsActiveHumanSurvivor(attacker)
+        || !IsActiveHumanSurvivor(victim)
+        || attacker == victim)
+    {
+        return;
+    }
+
+    char damageType[32];
+    GetFriendlyFireDamageType(inflictor, weapon, damagetype, damageType, sizeof(damageType));
+    RecordFriendlyFireEvent(attacker, victim, damageType, damage);
+}
+
+void GetFriendlyFireDamageType(int inflictor, int weapon, int damagetype, char[] buffer, int maxlen)
+{
+    if (IsFireDamage(damagetype))
+    {
+        strcopy(buffer, maxlen, "fire");
+        return;
+    }
+
+    if ((damagetype & DMG_BLAST) != 0)
+    {
+        strcopy(buffer, maxlen, "explosion");
+        return;
+    }
+
+    if (IsBulletDamage(damagetype))
+    {
+        strcopy(buffer, maxlen, "bullet");
+        return;
+    }
+
+    if (IsMeleeWeaponEntity(inflictor)
+        || IsMeleeWeaponEntity(weapon)
+        || ((damagetype & DMG_SLASH) != 0)
+        || ((damagetype & DMG_CLUB) != 0))
+    {
+        strcopy(buffer, maxlen, "melee");
+        return;
+    }
+
+    strcopy(buffer, maxlen, "other");
+}
+
+void CheckRecentKillForHumanIncap(int attacker, int victim)
+{
+    if (!IsActiveHumanSurvivor(attacker)
+        || !IsActiveHumanSurvivor(victim)
+        || attacker == victim)
+    {
+        return;
+    }
+
+    int now = GetTime();
+    if (g_iRecentHumanKillTime[attacker] > 0
+        && now - g_iRecentHumanKillTime[attacker] <= (FF_KILL_LOOKBACK_MINUTES * 60))
+    {
+        ApplyImmediateRecentKillBan(attacker, victim, "same_server_recent_kill_cache");
+        return;
+    }
+
+    if (g_bRecentKillCheckPending[attacker]
+        || !g_bDatabaseReady
+        || g_hDatabase == null
+        || !g_bFriendlyFireTableReady)
+    {
+        return;
+    }
+
+    char attackerSteamId[64];
+    char victimSteamId[64];
+    char attackerName[MAX_NAME_LENGTH];
+    char victimName[MAX_NAME_LENGTH];
+    if (!GetClientAuthId(attacker, AuthId_Steam2, attackerSteamId, sizeof(attackerSteamId), true)
+        || !GetClientAuthId(victim, AuthId_Steam2, victimSteamId, sizeof(victimSteamId), true)
+        || attackerSteamId[0] == '\0'
+        || victimSteamId[0] == '\0')
+    {
+        return;
+    }
+
+    GetClientName(attacker, attackerName, sizeof(attackerName));
+    GetClientName(victim, victimName, sizeof(victimName));
+
+    char escapedSteamId[128];
+    char query[768];
+    SQL_EscapeString(g_hDatabase, attackerSteamId, escapedSteamId, sizeof(escapedSteamId));
+    Format(
+        query,
+        sizeof(query),
+        "SELECT `event_time` FROM `%s` WHERE `attacker_steamid` = '%s' AND `damage_type` = 'kill' AND `event_time` >= DATE_SUB(NOW(), INTERVAL %d MINUTE) ORDER BY `event_time` DESC LIMIT 1;",
+        FRIENDLY_FIRE_TABLE,
+        escapedSteamId,
+        FF_KILL_LOOKBACK_MINUTES
+    );
+
+    DataPack pack = new DataPack();
+    pack.WriteCell(GetClientUserId(attacker));
+    pack.WriteCell(GetClientUserId(victim));
+    pack.WriteString(attackerSteamId);
+    pack.WriteString(victimSteamId);
+    pack.WriteString(attackerName);
+    pack.WriteString(victimName);
+
+    g_bRecentKillCheckPending[attacker] = true;
+    SQL_TQuery(g_hDatabase, SQL_OnRecentKillIncapCheck, query, pack);
+}
+
+public void SQL_OnRecentKillIncapCheck(Handle owner, Handle hndl, const char[] error, any data)
+{
+    DataPack pack = view_as<DataPack>(data);
+    pack.Reset();
+
+    int attackerUserId = pack.ReadCell();
+    int victimUserId = pack.ReadCell();
+    char expectedAttackerSteamId[64];
+    char expectedVictimSteamId[64];
+    char attackerName[MAX_NAME_LENGTH];
+    char victimName[MAX_NAME_LENGTH];
+    pack.ReadString(expectedAttackerSteamId, sizeof(expectedAttackerSteamId));
+    pack.ReadString(expectedVictimSteamId, sizeof(expectedVictimSteamId));
+    pack.ReadString(attackerName, sizeof(attackerName));
+    pack.ReadString(victimName, sizeof(victimName));
+    delete pack;
+
+    int attacker = GetClientOfUserId(attackerUserId);
+    int victim = GetClientOfUserId(victimUserId);
+
+    if (attacker > 0 && attacker <= MaxClients)
+    {
+        g_bRecentKillCheckPending[attacker] = false;
+    }
+
+    if (hndl == null)
+    {
+        LogError("[RBS FF] Recent-kill FF lookup failed for %s: %s", expectedAttackerSteamId, error);
+        RbsFfLog(
+            "Recent-kill FF lookup failed: attacker_steamid=\"%s\" error=\"%s\".",
+            expectedAttackerSteamId,
+            error
+        );
+        return;
+    }
+
+    if (!SQL_FetchRow(hndl))
+    {
+        return;
+    }
+
+    // The qualifying incap already happened. Team/spectator changes after the
+    // event must not let the attacker evade the result while the async query runs.
+    if (attacker > 0 && IsClientInGame(attacker) && !IsFakeClient(attacker))
+    {
+        char currentSteamId[64];
+        if (GetClientAuthId(attacker, AuthId_Steam2, currentSteamId, sizeof(currentSteamId), true)
+            && StrEqual(currentSteamId, expectedAttackerSteamId, false))
+        {
+            ApplyImmediateRecentKillBan(attacker, victim, "shared_database_recent_kill");
+            return;
+        }
+    }
+
+    // Disconnecting during the lookup must not evade the same shared group ban.
+    SaveGroupBanIdentityToDatabase(expectedAttackerSteamId, attackerName);
+    AnnounceFriendlyFireBanByName(attackerName);
+    RbsFfLog(
+        "Recent-kill griefer ban applied after attacker left: name=\"%s\" steamid=\"%s\" second_stage_victim=\"%s\" victim_steamid=\"%s\" lookback_minutes=%d duration_minutes=%d.",
+        attackerName,
+        expectedAttackerSteamId,
+        victimName,
+        expectedVictimSteamId,
+        FF_KILL_LOOKBACK_MINUTES,
+        BAN_MINUTES
+    );
+}
+
+void ApplyImmediateRecentKillBan(int attacker, int victim, const char[] source)
+{
+    if (attacker <= 0 || attacker > MaxClients || !IsClientInGame(attacker) || IsFakeClient(attacker))
+    {
+        return;
+    }
+
+    char attackerName[MAX_NAME_LENGTH];
+    char attackerSteamId[64];
+    char victimDetails[512];
+    GetClientName(attacker, attackerName, sizeof(attackerName));
+    if (!GetClientAuthId(attacker, AuthId_Steam2, attackerSteamId, sizeof(attackerSteamId), true)
+        || attackerSteamId[0] == '\0')
+    {
+        return;
+    }
+
+    if (victim > 0 && victim <= MaxClients && IsClientInGame(victim))
+    {
+        GetClientAuditDetails(victim, victimDetails, sizeof(victimDetails));
+    }
+    else
+    {
+        strcopy(victimDetails, sizeof(victimDetails), "unavailable");
+    }
+
+    // Prevent the kick/disconnect callback from applying a second copy of the ban.
+    g_bBanOnDisconnect[attacker] = false;
+
+    SaveGroupBanIdentityToDatabase(attackerSteamId, attackerName);
+    AnnounceFriendlyFireBanByName(attackerName);
+
+    RbsFfLog(
+        "Immediate recent-kill griefer ban triggered: attacker_name=\"%s\" attacker_steamid=\"%s\" second_stage_victim={%s} source=\"%s\" rule=\"kill_within_%d_minutes_then_real_human_incap\" duration_minutes=%d.",
+        attackerName,
+        attackerSteamId,
+        victimDetails,
+        source,
+        FF_KILL_LOOKBACK_MINUTES,
+        BAN_MINUTES
+    );
+    LogMessage(
+        "%s (%s) got registered in the group TK ban database for %d minutes after a real-human FF kill within %d minutes was followed by a real-human FF incapacitation.",
+        attackerName,
+        attackerSteamId,
+        BAN_MINUTES,
+        FF_KILL_LOOKBACK_MINUTES
+    );
+
+    RbsFfLanguage language = GetRbsFfLanguage(attacker);
+    KickClient(attacker, g_sGrieferKickMessage[language], BAN_MINUTES);
+}
+
+void SaveGroupBanIdentityToDatabase(const char[] steamId, const char[] playerName)
+{
+    if (!g_bDatabaseReady || g_hDatabase == null)
+    {
+        LogError("[RBS FF] Could not save group ban for %s: database is not ready.", playerName);
+        return;
+    }
+
+    if (StrContains(steamId, "STEAM_", false) != 0)
+    {
+        LogError("[RBS FF] Could not save group ban for %s: Steam2 identity was not available.", playerName);
         return;
     }
 
     char escapedSteamId[128];
     char escapedName[MAX_NAME_LENGTH * 2 + 1];
-
-    SQL_EscapeString(g_hDatabase, g_sWatchIdentity[client], escapedSteamId, sizeof(escapedSteamId));
-    SQL_EscapeString(g_hDatabase, g_sWatchName[client], escapedName, sizeof(escapedName));
-
     char query[512];
-    Format(query, sizeof(query), "INSERT INTO `%s` (`steamid`, `name`, `banned_until`) VALUES ('%s', '%s', DATE_ADD(NOW(), INTERVAL %d MINUTE)) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`), `banned_until` = VALUES(`banned_until`);", DATABASE_TABLE, escapedSteamId, escapedName, BAN_MINUTES);
-
-    RbsFfLog(
-        "Database group-ban query queued: name=\"%s\" steamid=\"%s\" duration_minutes=%d table=\"%s\".",
-        g_sWatchName[client],
-        g_sWatchIdentity[client],
-        BAN_MINUTES,
-        DATABASE_TABLE
+    SQL_EscapeString(g_hDatabase, steamId, escapedSteamId, sizeof(escapedSteamId));
+    SQL_EscapeString(g_hDatabase, playerName, escapedName, sizeof(escapedName));
+    Format(
+        query,
+        sizeof(query),
+        "INSERT INTO `%s` (`steamid`, `name`, `banned_until`) VALUES ('%s', '%s', DATE_ADD(NOW(), INTERVAL %d MINUTE)) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`), `banned_until` = VALUES(`banned_until`);",
+        DATABASE_TABLE,
+        escapedSteamId,
+        escapedName,
+        BAN_MINUTES
     );
-
     SQL_TQuery(g_hDatabase, SQL_OnQueryComplete, query);
+}
+
+void AnnounceFriendlyFireBanByName(const char[] playerName)
+{
+    for (int recipient = 1; recipient <= MaxClients; recipient++)
+    {
+        if (!IsClientInGame(recipient) || IsFakeClient(recipient))
+        {
+            continue;
+        }
+
+        RbsFfLanguage language = GetRbsFfLanguage(recipient);
+        CPrintToChat(
+            recipient,
+            g_sFriendlyFireBanMessage[language],
+            playerName,
+            BAN_MINUTES
+        );
+    }
 }
 
 void ClearMemberTkGuardState(int client)
@@ -1418,7 +2401,7 @@ void ClearMemberTkGuardState(int client)
     g_fMemberTkReflectUntil[client] = 0.0;
 }
 
-bool ShouldReflectMemberBulletDamage(int attacker)
+bool ShouldReflectMemberFriendlyFireDamage(int attacker)
 {
     if (g_iMemberTkGuardCount[attacker] >= MEMBER_TK_GUARD_LIMIT)
     {
@@ -1431,7 +2414,7 @@ bool ShouldReflectMemberBulletDamage(int attacker)
         return true;
     }
 
-    // Outside a reflection window, allow three qualifying friendly-fire hits.
+    // Outside a reflection window, allow three qualifying bullet/melee friendly-fire hits.
     // The third hit completes one grace stage and starts the five-second window.
     // After three completed stages, all further qualifying damage reflects for
     // the rest of the round.
@@ -1542,17 +2525,7 @@ void MarkAttackerForHumanIncapDisconnectBan(int victim, int attacker)
 
 bool IsHumanControlledSurvivor(int client)
 {
-    if (!IsSurvivor(client))
-    {
-        return false;
-    }
-
-    if (!IsFakeClient(client))
-    {
-        return true;
-    }
-
-    return (GetAfkOwnerOfBot(client) > 0);
+    return IsSurvivor(client) && ResolveResponsibleHumanClient(client) > 0;
 }
 
 void MarkOwnCharacterForRestore(int client, const char[] reason)
@@ -1917,7 +2890,7 @@ bool IsProtectedVictim(int victim, int attacker)
         return false;
     }
 
-    if (!IsActiveHumanSurvivor(attacker))
+    if (!IsSurvivor(attacker))
     {
         return false;
     }
@@ -2205,7 +3178,7 @@ void ClearSavedProtectedState(int client)
 
 void ReverseDamageToAttacker(int attacker, int protectedVictim, int inflictor, float damage, int damagetype, int weapon, float damageForce[3], float damagePosition[3])
 {
-    if (damage <= 0.0 || !IsActiveHumanSurvivor(attacker))
+    if (damage <= 0.0 || !IsSurvivor(attacker))
     {
         return;
     }
@@ -2218,6 +3191,14 @@ void ReverseDamageToAttacker(int attacker, int protectedVictim, int inflictor, f
     g_iPendingPunishVictimUserId[attacker] = GetClientUserId(protectedVictim);
 
     SDKHooks_TakeDamage(attacker, safeInflictor, attacker, damage, damagetype, safeWeapon, damageForce, damagePosition);
+
+    // Votes/restoration are human-player systems. A bot body can receive the
+    // reflected punishment, but reflection against a bot never creates Rank
+    // accountability or a synthetic human watch.
+    if (!IsActiveHumanSurvivor(attacker))
+    {
+        return;
+    }
 
     RequestReflectedFriendlyFireKickVote(attacker, protectedVictim);
 
@@ -2368,6 +3349,53 @@ int GetActiveWeapon(int client)
     return GetEntPropEnt(client, Prop_Send, "m_hActiveWeapon");
 }
 
+int ResolveResponsibleHumanClient(int actor)
+{
+    if (actor <= 0 || actor > MaxClients || !IsClientInGame(actor))
+    {
+        return 0;
+    }
+
+    if (!IsFakeClient(actor))
+    {
+        return actor;
+    }
+
+    if (IsBotSurvivor(actor))
+    {
+        return GetAfkOwnerOfBot(actor);
+    }
+
+    return 0;
+}
+
+int GetHumanControllerOfSurvivor(int survivorBody)
+{
+    if (!IsSurvivor(survivorBody))
+    {
+        return 0;
+    }
+
+    return ResolveResponsibleHumanClient(survivorBody);
+}
+
+int GetMemberControllerOfSurvivor(int survivorBody)
+{
+    int human = GetHumanControllerOfSurvivor(survivorBody);
+    if (human <= 0 || !RBSPData_IsMember(human))
+    {
+        return 0;
+    }
+
+    return human;
+}
+
+bool IsMemberSurvivorBody(int survivorBody)
+{
+    return GetMemberControllerOfSurvivor(survivorBody) > 0;
+}
+
+
 int GetAfkOwnerOfBot(int bot)
 {
     if (!IsBotSurvivor(bot))
@@ -2394,18 +3422,6 @@ int GetAfkOwnerOfBot(int bot)
 
     return owner;
 }
-
-bool IsAfkGroupMemberBot(int bot)
-{
-    int owner = GetAfkOwnerOfBot(bot);
-    if (owner <= 0)
-    {
-        return false;
-    }
-
-    return RBSPData_IsMember(owner);
-}
-
 
 void LogPlayerDeathAudit(Event event, int victim, int attacker)
 {
@@ -2635,9 +3651,11 @@ void GetClientAuditDetails(int client, char[] buffer, int maxlen)
     if (IsClientInGame(client))
     {
         team = GetClientTeam(client);
-        if (!IsFakeClient(client))
+
+        int responsibleHuman = ResolveResponsibleHumanClient(client);
+        if (responsibleHuman > 0)
         {
-            groupMember = RBSPData_IsMember(client);
+            groupMember = RBSPData_IsMember(responsibleHuman);
         }
     }
 

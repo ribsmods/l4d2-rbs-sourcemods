@@ -5,8 +5,9 @@
 #include <sdktools>
 #include <sdkhooks>
 #include <multicolors>
+#include <sceneprocessor>
 
-#define PLUGIN_VERSION "1.0.39"
+#define PLUGIN_VERSION "1.0.78"
 #define MAX_TRACKED_ENTITIES 2049
 
 enum MoreVocalizeLanguage
@@ -46,6 +47,22 @@ enum VocalPhrase
     PHRASE_NEED_HEALTH,
     PHRASE_NICE_JOB,
     PHRASE_DEAD
+};
+
+enum SmartLookGuidePhase
+{
+    SmartLookGuide_None = 0,
+    SmartLookGuide_WaitCallerVocalize,
+    SmartLookGuide_WaitBotYes,
+    SmartLookGuide_Moving,
+    SmartLookGuide_WaitSuccessVocalize
+};
+
+enum BotPositionGuidePurpose
+{
+    BotPositionGuide_None = 0,
+    BotPositionGuide_Inspect,
+    BotPositionGuide_ComeToCaller
 };
 
 enum UsefulItem
@@ -141,6 +158,37 @@ char g_sMarkerLightColor[32] = "95 75 50";
 int g_iMarkerLightBrightness = 1;
 float g_fMarkerLightDistance = 72.0;
 
+// SmartLook bot guide.
+// Once a bot commits to moving, CommandABot MOVE remains active continuously
+// until the point becomes visible, normal gameplay interrupts it, or the
+// four-second movement cap is reached.
+float g_fSmartLookBotGuideCheckInterval = 0.10;
+float g_fSmartLookBotGuideMaxDuration = 60.0;
+float g_fSmartLookBotGuideCloseDistance = 96.0;
+// When an Inspect bot reaches the marked point, inject one native USE tap.
+// This deliberately does not depend on identifying a func_button.
+// Match announce-style progression attribution: a button/output that fires
+// immediately after a bot USE tap can be linked back to that bot.
+float g_fSmartLookBotUseConfirmWindow = 0.75;
+float g_fBotPositionGuideRefreshInterval = 0.50;
+// Position-guide vocal profiles.
+// These are deliberately separate even when concepts currently match, so
+// Look, Spray Look and Help/StayTogether can be tuned independently.
+char g_sLookGuideAckVocalize[48] = "PlayerYes";
+char g_sLookGuideTargetVocalize[48] = "SmartLook";
+char g_sLookGuideEmptyVocalize[48] = "PlayerAreaClear";
+char g_sLookGuideFailVocalize[48] = "ResponseSoftDispleasureSwear";
+
+char g_sSprayGuideAckVocalize[48] = "PlayerYes";
+char g_sSprayGuideTargetVocalize[48] = "SmartLook";
+char g_sSprayGuideEmptyVocalize[48] = "PlayerAreaClear";
+char g_sSprayGuideFailVocalize[48] = "ResponseSoftDispleasureSwear";
+
+char g_sComeGuideAckVocalize[48] = "PlayerToTheRescue";
+char g_sComeGuideTargetVocalize[48] = "PlayerAnswerLostCall";
+char g_sComeGuideEmptyVocalize[48] = "PlayerAnswerLostCall";
+char g_sComeGuideFailVocalize[48] = "PlayerSorry";
+
 // One cooldown timestamp per player slot. Vocalizer phrases, manual SmartLook,
 // and accepted player sprays all claim this same timestamp for that player.
 float g_fNextPlayerChatTime[MAXPLAYERS + 1];
@@ -171,10 +219,37 @@ int g_iClientMarkerSpriteRef[MAXPLAYERS + 1][MAXPLAYERS + 1];
 int g_iClientMarkerLightRef[MAXPLAYERS + 1];
 int g_iClientMarkerGlowRef[MAXPLAYERS + 1];
 int g_iClientMarkerGeneration[MAXPLAYERS + 1];
-
 bool g_bIncapacitatedMarkerActive[MAXPLAYERS + 1];
 int g_iIncapacitatedMarkerSpriteRef[MAXPLAYERS + 1];
 int g_iIncapacitatedMarkerGlowRef[MAXPLAYERS + 1];
+
+int g_iSmartLookGuideGeneration[MAXPLAYERS + 1];
+int g_iSmartLookGuideOwnerUserId[MAXPLAYERS + 1];
+int g_iSmartLookGuideOwnerMarkerGeneration[MAXPLAYERS + 1];
+int g_iSmartLookGuideTargetRef[MAXPLAYERS + 1];
+float g_fSmartLookGuideWorldPosition[MAXPLAYERS + 1][3];
+float g_fSmartLookGuideStartTime[MAXPLAYERS + 1];
+float g_fBotPositionGuideNextRefresh[MAXPLAYERS + 1];
+SmartLookGuidePhase g_iSmartLookGuidePhase[MAXPLAYERS + 1];
+BotPositionGuidePurpose g_iBotPositionGuidePurpose[MAXPLAYERS + 1];
+bool g_bSmartLookGuideWaitForCallerVocalize[MAXPLAYERS + 1];
+bool g_bSmartLookGuideMoveActive[MAXPLAYERS + 1];
+// Real player-command +USE injection used by SmartLook inspection.
+bool g_bSmartLookForceUseActive[MAXPLAYERS + 1];
+float g_fSmartLookLastUseCommandAt[MAXPLAYERS + 1];
+// Empty/world-point Inspect waits briefly after its one-frame USE tap before
+// saying AreaClear. A confirmed progression/button use replaces that fallback
+// with PlayerEmphaticGo instead.
+float g_fSmartLookUseResultDeadline[MAXPLAYERS + 1];
+bool g_bBotPositionGuideIgnoreNextEndScene[MAXPLAYERS + 1];
+char g_sBotPositionGuideAck[MAXPLAYERS + 1][48];
+char g_sBotPositionGuideTargetSuccess[MAXPLAYERS + 1][48];
+char g_sBotPositionGuideEmptySuccess[MAXPLAYERS + 1][48];
+char g_sBotPositionGuideFailure[MAXPLAYERS + 1][48];
+
+
+
+public Action Command_VocalizeDebug(int client, int args);
 
 public void OnPluginStart()
 {
@@ -183,6 +258,13 @@ public void OnPluginStart()
         SetFailState("This plugin is for Left 4 Dead 2 only.");
     }
 
+    RegAdminCmd(
+        "l4d2_rbs_vocalize",
+        Command_VocalizeDebug,
+        ADMFLAG_ROOT,
+        "Toggle RBS vocalize debug output."
+    );
+
     AddCommandListener(Command_Vocalize, "vocalize");
 
     HookEvent("round_start", Event_RoundReset, EventHookMode_PostNoCopy);
@@ -190,6 +272,21 @@ public void OnPluginStart()
     HookEvent("player_death", Event_PlayerDeath, EventHookMode_Post);
     HookEvent("player_spawn", Event_PlayerReset, EventHookMode_Post);
     HookEvent("player_team", Event_PlayerReset, EventHookMode_Post);
+    HookEvent("player_hurt", Event_PlayerHurt, EventHookMode_Post);
+
+    // Announce-style progression detection. The visible model a player aims at
+    // is often only a prop_dynamic; player_use / outputs tell us when the
+    // engine actually accepted a button/event interaction.
+    HookEvent("player_use", Event_PlayerUse, EventHookMode_Post);
+    HookEvent("success_checkpoint_button_used", Event_CheckpointButtonUsed, EventHookMode_Post);
+    HookEvent("create_panic_event", Event_CreatePanicEvent, EventHookMode_Post);
+
+    HookEntityOutput("func_button", "OnPressed", Output_ProgressionActivated);
+    HookEntityOutput("func_button_timed", "OnPressed", Output_ProgressionActivated);
+    HookEntityOutput("func_button_timed", "OnTimeUp", Output_ProgressionActivated);
+    HookEntityOutput("func_rot_button", "OnPressed", Output_ProgressionActivated);
+    HookEntityOutput("momentary_rot_button", "OnFullyOpen", Output_ProgressionActivated);
+    HookEntityOutput("point_prop_use_target", "OnUseFinished", Output_ProgressionActivated);
 
     HookEvent("player_incapacitated_start", Event_PlayerIncapacitatedStart, EventHookMode_Post);
     HookEvent("player_incapacitated", Event_PlayerIncapacitated, EventHookMode_Post);
@@ -214,10 +311,57 @@ public void OnPluginStart()
     }
 }
 
+public Action OnPlayerRunCmd(
+    int client,
+    int &buttons,
+    int &impulse,
+    float vel[3],
+    float angles[3],
+    int &weapon,
+    int &subtype,
+    int &cmdnum,
+    int &tickcount,
+    int &seed,
+    int mouse[2]
+)
+{
+    if (client <= 0 || client > MaxClients || !g_bSmartLookForceUseActive[client])
+    {
+        return Plugin_Continue;
+    }
+
+    // Consume the request immediately. IN_USE is injected into this command
+    // frame only, so the bot taps USE once instead of holding it.
+    g_bSmartLookForceUseActive[client] = false;
+
+    if (!IsClientInGame(client)
+        || !IsFakeClient(client)
+        || GetClientTeam(client) != 2
+        || !IsPlayerAlive(client))
+    {
+        return Plugin_Continue;
+    }
+
+    float now = GetGameTime();
+
+    // Keep a short announce-style attribution window. Some progression
+    // outputs do not report the Survivor directly as their activator.
+    g_fSmartLookLastUseCommandAt[client] = now;
+    buttons |= IN_USE;
+
+    DebugLog(
+        "SmartLook USE impulse: bot=%N injected IN_USE for one command frame.",
+        client
+    );
+
+    return Plugin_Changed;
+}
+
 public void OnPluginEnd()
 {
     for (int client = 1; client <= MaxClients; client++)
     {
+        StopBotPositionGuide(client, true);
         ClearClientMarker(client);
         ClearIncapacitatedMarker(client);
     }
@@ -236,11 +380,419 @@ public void OnMapStart()
 
 public void OnClientDisconnect(int client)
 {
+    StopBotPositionGuide(client, true);
+    g_bSmartLookForceUseActive[client] = false;
+    g_fSmartLookLastUseCommandAt[client] = 0.0;
+
+    int leavingUserId = GetClientUserId(client);
+    for (int bot = 1; bot <= MaxClients; bot++)
+    {
+        if (g_iSmartLookGuideOwnerUserId[bot] == leavingUserId)
+        {
+            StopBotPositionGuide(bot, true);
+        }
+    }
+
     ClearClientMarkersForTarget(client);
     ClearClientMarker(client);
     ClearIncapacitatedMarker(client);
     RemovePrivateSpritesForRecipient(client);
     ClearPlayerChatCooldown(client);
+}
+
+public int OnSceneStageChanged(int scene, SceneStages stage)
+{
+    if (stage != SceneStage_Started)
+    {
+        return 0;
+    }
+
+    int actor = GetActorFromScene(scene);
+
+    if (actor <= 0
+        || actor > MaxClients
+        || !IsClientInGame(actor)
+        || !IsFakeClient(actor)
+        || GetClientTeam(actor) != 2)
+    {
+        return 0;
+    }
+
+    // A guide's own final response is expected dialogue, not a reason to make
+    // the other guided bots abandon their approach. Consume this exemption
+    // exactly once when that bot's completion/failure scene actually starts.
+    if (g_bBotPositionGuideIgnoreNextEndScene[actor])
+    {
+        g_bBotPositionGuideIgnoreNextEndScene[actor] = false;
+        return 0;
+    }
+
+    // Smoker smoke coughing is ambient/forced survivor speech, not a decision
+    // by the bot to abandon the current movement task. Let the cough scene
+    // play normally without cancelling any active position guides.
+    if (IsBotPositionGuideSpeechStopException(scene))
+    {
+        return 0;
+    }
+
+    if (!AnyBotPositionGuideMoving())
+    {
+        return 0;
+    }
+
+    // Any other unrelated Survivor-bot scene while a guided MOVE is active
+    // still means normal gameplay wins. Abort every active position guide.
+    StopAllBotPositionGuides();
+
+    return 0;
+}
+
+bool IsBotPositionGuideSpeechStopException(int scene)
+{
+    char vocalize[96];
+    GetSceneVocalize(scene, vocalize, sizeof(vocalize));
+
+    if (vocalize[0] == '\0')
+    {
+        return false;
+    }
+
+    return CommandStartsWith(vocalize, "iMT_PlayerCoughing")
+        || CommandStartsWith(vocalize, "iMT_PlayerReloading");
+}
+
+bool AnyBotPositionGuideMoving()
+{
+    for (int bot = 1; bot <= MaxClients; bot++)
+    {
+        if (g_bSmartLookGuideMoveActive[bot])
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void StopAllBotPositionGuides()
+{
+    for (int bot = 1; bot <= MaxClients; bot++)
+    {
+        if (g_iSmartLookGuidePhase[bot] != SmartLookGuide_None
+            || g_bSmartLookGuideMoveActive[bot]
+            || g_bSmartLookForceUseActive[bot])
+        {
+            StopBotPositionGuide(bot, true);
+        }
+    }
+}
+
+bool IsActiveBotPositionGuide()
+{
+    for (int bot = 1; bot <= MaxClients; bot++)
+    {
+        if (g_iSmartLookGuidePhase[bot] != SmartLookGuide_None
+            || g_bSmartLookGuideMoveActive[bot]
+            || g_bSmartLookForceUseActive[bot])
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool IsSurvivorBotClient(int client)
+{
+    return client >= 1
+        && client <= MaxClients
+        && IsClientInGame(client)
+        && IsFakeClient(client)
+        && GetClientTeam(client) == 2;
+}
+
+int GetProgressionClassType(const char[] classname)
+{
+    static const char classes[][] =
+    {
+        "func_button",
+        "func_button_timed",
+        "func_rot_button",
+        "momentary_rot_button",
+        "point_prop_use_target",
+        "trigger_finale",
+        "prop_dynamic",
+        "prop_dynamic_override"
+    };
+
+    for (int i = 0; i < sizeof(classes); i++)
+    {
+        if (StrEqual(classname, classes[i], false))
+        {
+            // The first six are progression entities by class alone. Dynamic
+            // props are accepted only when their targetname looks event-like.
+            return i < 6 ? 2 : 1;
+        }
+    }
+
+    return 0;
+}
+
+void GetProgressionEntityTargetName(int entity, char[] buffer, int maxlen)
+{
+    buffer[0] = '\0';
+
+    if (entity <= MaxClients || !IsValidEntity(entity))
+    {
+        return;
+    }
+
+    if (HasEntProp(entity, Prop_Data, "m_iName"))
+    {
+        GetEntPropString(entity, Prop_Data, "m_iName", buffer, maxlen);
+    }
+}
+
+bool HasProgressionKeyword(const char[] text)
+{
+    if (text[0] == '\0')
+    {
+        return false;
+    }
+
+    static const char keywords[][] =
+    {
+        "event",
+        "button",
+        "switch",
+        "generator",
+        "lever",
+        "elevator",
+        "lift",
+        "bridge",
+        "finale",
+        "panic",
+        "crescendo",
+        "radio",
+        "rescue",
+        "fuel",
+        "gas",
+        "crank",
+        "control",
+        "power",
+        "gate",
+        "ferry",
+        "tram",
+        "train"
+    };
+
+    for (int i = 0; i < sizeof(keywords); i++)
+    {
+        if (StrContains(text, keywords[i], false) != -1)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool IsProgressionEntity(int entity)
+{
+    if (entity <= MaxClients || !IsValidEntity(entity))
+    {
+        return false;
+    }
+
+    char classname[64];
+    GetEntityClassname(entity, classname, sizeof(classname));
+
+    int classType = GetProgressionClassType(classname);
+    if (classType == 2)
+    {
+        return true;
+    }
+
+    if (classType == 0)
+    {
+        return false;
+    }
+
+    char targetName[128];
+    GetProgressionEntityTargetName(entity, targetName, sizeof(targetName));
+    return HasProgressionKeyword(targetName);
+}
+
+int FindRecentSmartLookUseBot(int preferredBot = 0)
+{
+    float now = GetGameTime();
+
+    if (IsSurvivorBotClient(preferredBot)
+        && g_fSmartLookLastUseCommandAt[preferredBot] > 0.0
+        && now - g_fSmartLookLastUseCommandAt[preferredBot]
+            <= g_fSmartLookBotUseConfirmWindow)
+    {
+        return preferredBot;
+    }
+
+    int bestBot = 0;
+    float bestTime = 0.0;
+
+    for (int bot = 1; bot <= MaxClients; bot++)
+    {
+        if (!IsSurvivorBotClient(bot))
+        {
+            continue;
+        }
+
+        float useAt = g_fSmartLookLastUseCommandAt[bot];
+        if (useAt <= 0.0
+            || now - useAt > g_fSmartLookBotUseConfirmWindow
+            || useAt <= bestTime)
+        {
+            continue;
+        }
+
+        bestTime = useAt;
+        bestBot = bot;
+    }
+
+    return bestBot;
+}
+
+void StopGuidesForBotProgressionUse(
+    int bot,
+    int entity,
+    const char[] source
+)
+{
+    if (!IsSurvivorBotClient(bot) || !IsActiveBotPositionGuide())
+    {
+        return;
+    }
+
+    char classname[64];
+    char targetName[128];
+    classname[0] = '\0';
+    targetName[0] = '\0';
+
+    if (entity > MaxClients && IsValidEntity(entity))
+    {
+        GetEntityClassname(entity, classname, sizeof(classname));
+        GetProgressionEntityTargetName(entity, targetName, sizeof(targetName));
+    }
+
+    if (classname[0] == '\0')
+    {
+        strcopy(classname, sizeof(classname), "<none>");
+    }
+
+    if (targetName[0] == '\0')
+    {
+        strcopy(targetName, sizeof(targetName), "<none>");
+    }
+
+    DebugLog(
+        "Bot progression interaction CONFIRMED: source=%s bot=%N entity=%d class=%s name=%s -> stopping all bot position guides; bot will vocalize PlayerEmphaticGo.",
+        source,
+        bot,
+        entity,
+        classname,
+        targetName
+    );
+
+    // Stop every outstanding order first. This also prevents the other bots'
+    // pending empty-result vocalizers from firing after one bot successfully
+    // activated the progression object.
+    StopAllBotPositionGuides();
+
+    // A confirmed button/progression interaction is a successful action, not
+    // an empty inspection. Use the positive push-forward response instead of
+    // the normal PlayerAreaClear fallback.
+    VocalizePositionGuideEndLine(bot, "PlayerEmphaticGo");
+}
+
+public void Event_PlayerUse(Event event, const char[] name, bool dontBroadcast)
+{
+    int bot = GetClientOfUserId(event.GetInt("userid"));
+    int entity = event.GetInt("targetid");
+
+    if (!IsSurvivorBotClient(bot) || !IsProgressionEntity(entity))
+    {
+        return;
+    }
+
+    StopGuidesForBotProgressionUse(bot, entity, "player_use");
+}
+
+public void Output_ProgressionActivated(
+    const char[] output,
+    int caller,
+    int activator,
+    float delay
+)
+{
+    if (!IsProgressionEntity(caller))
+    {
+        return;
+    }
+
+    int bot = FindRecentSmartLookUseBot(activator);
+    if (bot <= 0)
+    {
+        return;
+    }
+
+    StopGuidesForBotProgressionUse(bot, caller, output);
+}
+
+public void Event_CheckpointButtonUsed(Event event, const char[] name, bool dontBroadcast)
+{
+    int bot = GetClientOfUserId(event.GetInt("userid"));
+    if (!IsSurvivorBotClient(bot))
+    {
+        bot = FindRecentSmartLookUseBot();
+    }
+
+    if (bot > 0)
+    {
+        StopGuidesForBotProgressionUse(bot, -1, "success_checkpoint_button_used");
+    }
+}
+
+public void Event_CreatePanicEvent(Event event, const char[] name, bool dontBroadcast)
+{
+    int bot = GetClientOfUserId(event.GetInt("userid"));
+    if (!IsSurvivorBotClient(bot))
+    {
+        bot = FindRecentSmartLookUseBot();
+    }
+
+    if (bot > 0)
+    {
+        StopGuidesForBotProgressionUse(bot, -1, "create_panic_event");
+    }
+}
+
+public void Event_PlayerHurt(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+
+    if (client <= 0
+        || client > MaxClients
+        || !IsClientInGame(client)
+        || !IsFakeClient(client)
+        || GetClientTeam(client) != 2)
+    {
+        return;
+    }
+
+    // Taking damage means real gameplay has priority over optional SmartLook.
+    // Cancel at any phase and release any active MOVE order immediately.
+    if (g_iSmartLookGuidePhase[client] != SmartLookGuide_None)
+    {
+        StopBotPositionGuide(client, true);
+    }
 }
 
 public void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast)
@@ -338,6 +890,7 @@ void ResetMarkerTracking()
 {
     for (int client = 1; client <= MaxClients; client++)
     {
+        StopBotPositionGuide(client, true);
         for (int recipient = 1; recipient <= MaxClients; recipient++)
         {
             g_iClientMarkerSpriteRef[client][recipient] = INVALID_ENT_REFERENCE;
@@ -346,6 +899,8 @@ void ResetMarkerTracking()
         g_iClientMarkerLightRef[client] = INVALID_ENT_REFERENCE;
         g_iClientMarkerGlowRef[client] = INVALID_ENT_REFERENCE;
         g_iClientMarkerGeneration[client] = 0;
+        g_bSmartLookForceUseActive[client] = false;
+        g_fSmartLookLastUseCommandAt[client] = 0.0;
 
         g_bIncapacitatedMarkerActive[client] = false;
         g_iIncapacitatedMarkerSpriteRef[client] = INVALID_ENT_REFERENCE;
@@ -489,7 +1044,7 @@ void TriggerSpraySmartLook(int client)
     }
 
     ClearClientMarker(client);
-    HandleManualSmartLook(client);
+    HandleManualSmartLook(client, false);
 }
 
 bool IsRealInGameClient(int client)
@@ -535,7 +1090,7 @@ public Action Command_Vocalize(int client, const char[] command, int argc)
         }
 
         ClearClientMarker(client);
-        HandleManualSmartLook(client);
+        HandleManualSmartLook(client, true);
         return Plugin_Continue;
     }
 
@@ -550,11 +1105,111 @@ public Action Command_Vocalize(int client, const char[] command, int argc)
     VocalPhrase phrase = GetVocalPhrase(args);
     if (phrase != PHRASE_NONE)
     {
+        if (phrase == PHRASE_HELP
+            || phrase == PHRASE_STAY_TOGETHER
+            || phrase == PHRASE_HURRY
+            || phrase == PHRASE_MOVE_ON
+            || phrase == PHRASE_FOLLOW_ME)
+        {
+            StartComeToCallerBotPositionGuides(client);
+        }
+
         HandleLocalizedPhrase(client, phrase);
     }
 
+    // PARROT MODULE:
+    // Independent path. Any vocalizer concept can be copied to a survivor bot.
+    // It does not require GetVocalPhrase() approval.
+    QueueBotEchoVocalizeRaw(client, args);
+
     return Plugin_Continue;
 }
+
+
+
+
+void QueueBotEchoVocalizeRaw(int client, const char[] vocalize)
+{
+    if (vocalize[0] == '\0')
+    {
+        return;
+    }
+
+    int target = FindVisiblePlayerTarget(client);
+
+    if (target <= 0
+        || target > MaxClients
+        || !IsClientInGame(target)
+        || !IsFakeClient(target)
+        || GetClientTeam(target) != 2)
+    {
+        return;
+    }
+
+    char echo[64];
+    strcopy(echo, sizeof(echo), vocalize);
+
+    int hash = FindCharInString(echo, '#');
+    if (hash > 0)
+    {
+        echo[hash] = '\0';
+        TrimString(echo);
+    }
+
+    if (echo[0] == '\0')
+    {
+        return;
+    }
+
+    // True parrot mode:
+    // Do not wait for scenes. Every vocalize creates its own echo event.
+    // This intentionally allows spam/chained vocalizations.
+    DataPack pack = new DataPack();
+    pack.WriteCell(GetClientUserId(target));
+    pack.WriteString(echo);
+
+    CreateTimer(
+        0.5,
+        Timer_ParrotSpamEcho,
+        pack,
+        TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE
+    );
+}
+
+
+public Action Timer_ParrotSpamEcho(Handle timer, DataPack pack)
+{
+    pack.Reset();
+
+    int bot = GetClientOfUserId(pack.ReadCell());
+
+    char vocalize[64];
+    pack.ReadString(vocalize, sizeof(vocalize));
+
+    if (bot <= 0
+        || bot > MaxClients
+        || !IsClientInGame(bot)
+        || !IsFakeClient(bot)
+        || GetClientTeam(bot) != 2)
+    {
+        return Plugin_Stop;
+    }
+
+    if (vocalize[0] != '\0')
+    {
+        PerformSceneEx(
+            bot,
+            vocalize,
+            "",
+            DEFAULT_SCENE_PREDELAY,
+            DEFAULT_SCENE_PITCH,
+            SCENE_INITIATOR_PLUGIN
+        );
+    }
+
+    return Plugin_Stop;
+}
+
 
 bool CanUseManualSmartLook(int client)
 {
@@ -716,7 +1371,7 @@ void HandleLocalizedPhrase(int vocalizer, VocalPhrase phrase)
     }
 }
 
-void HandleManualSmartLook(int vocalizer)
+void HandleManualSmartLook(int vocalizer, bool waitForCallerVocalize)
 {
     int directEntity = -1;
     float hitPosition[3];
@@ -728,6 +1383,40 @@ void HandleManualSmartLook(int vocalizer)
         directEntity,
         hitPosition
     );
+
+    char directClass[64];
+    char directName[128];
+    char selectedClass[64];
+    char selectedName[128];
+    GetEntityDebugIdentity(
+        directEntity,
+        directClass,
+        sizeof(directClass),
+        directName,
+        sizeof(directName)
+    );
+    GetEntityDebugIdentity(
+        target,
+        selectedClass,
+        sizeof(selectedClass),
+        selectedName,
+        sizeof(selectedName)
+    );
+    DebugLog(
+        "SmartLook trace caller=%N hit=%d hitpos=(%.1f %.1f %.1f) direct=%d/%s/%s selected=%d/%s/%s.",
+        vocalizer,
+        didHit,
+        hitPosition[0],
+        hitPosition[1],
+        hitPosition[2],
+        directEntity,
+        directClass,
+        directName,
+        target,
+        selectedClass,
+        selectedName
+    );
+
     if (target > 0)
     {
         UsefulItem item = GetUsefulItem(target);
@@ -756,6 +1445,12 @@ void HandleManualSmartLook(int vocalizer)
                     g_iClientMarkerGlowRef[vocalizer]
                 );
             StartClientMarkerTimer(vocalizer, duration);
+
+            StartSmartLookBotGuideToEntity(
+                vocalizer,
+                target,
+                waitForCallerVocalize
+            );
             return;
         }
     }
@@ -781,6 +1476,10 @@ void HandleManualSmartLook(int vocalizer)
                 INVALID_ENT_REFERENCE
             );
         StartClientMarkerTimer(vocalizer, g_fEmptyDuration);
+
+        float guidePosition[3];
+        GetWorldMarkerPosition(hitPosition, hitNormal, guidePosition);
+        StartSmartLookBotGuideToWorldPoint(vocalizer, guidePosition, waitForCallerVocalize);
     }
 }
 
@@ -1478,6 +2177,42 @@ bool IsUsableEntity(int entity)
     return IsValidEntity(entity);
 }
 
+void GetEntityDebugIdentity(
+    int entity,
+    char[] classname,
+    int classnameLength,
+    char[] targetname,
+    int targetnameLength
+)
+{
+    strcopy(classname, classnameLength, "<invalid>");
+    strcopy(targetname, targetnameLength, "<none>");
+
+    if (entity <= MaxClients || !IsValidEntity(entity))
+    {
+        return;
+    }
+
+    GetEntityClassname(entity, classname, classnameLength);
+
+    if (HasEntProp(entity, Prop_Data, "m_iName"))
+    {
+        char entityName[128];
+        GetEntPropString(
+            entity,
+            Prop_Data,
+            "m_iName",
+            entityName,
+            sizeof(entityName)
+        );
+
+        if (entityName[0] != '\0')
+        {
+            strcopy(targetname, targetnameLength, entityName);
+        }
+    }
+}
+
 bool IsCharacterEntity(int entity)
 {
     if (entity <= 0)
@@ -1914,6 +2649,969 @@ void GetLocalizedItemName(
     }
 }
 
+bool IsSmartLookGuideCaller(int client)
+{
+    return client > 0
+        && client <= MaxClients
+        && IsClientInGame(client)
+        && !IsFakeClient(client)
+        && IsPlayerAlive(client)
+        && GetClientTeam(client) == 2;
+}
+
+bool IsValidSmartLookGuideOwner(
+    int client,
+    bool waitForCallerVocalize
+)
+{
+    if (waitForCallerVocalize)
+    {
+        return IsSmartLookGuideCaller(client);
+    }
+
+    // Spray SmartLook may come from an idle/dead/spectating real player.
+    return IsRealInGameClient(client);
+}
+
+bool IsSmartLookGuideBot(int client)
+{
+    if (client <= 0
+        || client > MaxClients
+        || !IsClientInGame(client)
+        || !IsFakeClient(client)
+        || !IsPlayerAlive(client)
+        || GetClientTeam(client) != 2)
+    {
+        return false;
+    }
+
+    if (HasSendProp(client, "m_isIncapacitated")
+        && GetEntProp(client, Prop_Send, "m_isIncapacitated", 1) != 0)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+bool IsBotRevivingSomeone(int bot)
+{
+    if (!IsSmartLookGuideBot(bot)
+        || !HasEntProp(bot, Prop_Send, "m_reviveTarget"))
+    {
+        return false;
+    }
+
+    int target = GetEntPropEnt(bot, Prop_Send, "m_reviveTarget");
+
+    return target > 0
+        && target <= MaxClients
+        && IsClientInGame(target)
+        && GetClientTeam(target) == 2;
+}
+
+bool CanBotAcceptPositionGuide(int bot)
+{
+    return IsSmartLookGuideBot(bot)
+        && !IsBotRevivingSomeone(bot);
+}
+
+bool SurvivorNeedsImmediateHelp(int client)
+{
+    if (client <= 0
+        || client > MaxClients
+        || !IsClientInGame(client)
+        || !IsPlayerAlive(client)
+        || GetClientTeam(client) != 2)
+    {
+        return false;
+    }
+
+    if (HasSendProp(client, "m_isIncapacitated")
+        && GetEntProp(client, Prop_Send, "m_isIncapacitated", 1) != 0)
+    {
+        return true;
+    }
+
+    if (HasSendProp(client, "m_isHangingFromLedge")
+        && GetEntProp(client, Prop_Send, "m_isHangingFromLedge", 1) != 0)
+    {
+        return true;
+    }
+
+    static const char attackerProps[][] =
+    {
+        "m_tongueOwner",
+        "m_pounceAttacker",
+        "m_jockeyAttacker",
+        "m_pummelAttacker"
+    };
+
+    for (int i = 0; i < sizeof(attackerProps); i++)
+    {
+        if (HasSendProp(client, attackerProps[i])
+            && GetEntPropEnt(client, Prop_Send, attackerProps[i]) > 0)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool AnySurvivorNeedsImmediateHelp()
+{
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (SurvivorNeedsImmediateHelp(client))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool BotHasVisibleThreats(int bot)
+{
+    return IsSmartLookGuideBot(bot)
+        && HasSendProp(bot, "m_hasVisibleThreats")
+        && GetEntProp(bot, Prop_Send, "m_hasVisibleThreats") != 0;
+}
+
+void StartSmartLookBotGuideToEntity(
+    int caller,
+    int target,
+    bool waitForCallerVocalize
+)
+{
+    if (!IsValidSmartLookGuideOwner(caller, waitForCallerVocalize)
+        || !IsUsableEntity(target))
+    {
+        return;
+    }
+
+    UsefulItem item = GetUsefulItem(target);
+    char specialName[32];
+    bool isSpecial =
+        GetSpecialInfectedName(target, specialName, sizeof(specialName));
+
+    if (item == ITEM_NONE && !isSpecial)
+    {
+        return;
+    }
+
+    float targetPosition[3];
+    if (!GetEntityAimPosition(target, targetPosition))
+    {
+        return;
+    }
+
+    int targetRef = EntIndexToEntRef(target);
+    if (targetRef == INVALID_ENT_REFERENCE)
+    {
+        return;
+    }
+
+    StartSmartLookBotGuidesForAllBots(
+        caller,
+        targetRef,
+        targetPosition,
+        waitForCallerVocalize
+    );
+}
+
+void StartSmartLookBotGuideToWorldPoint(
+    int caller,
+    const float targetPosition[3],
+    bool waitForCallerVocalize
+)
+{
+    if (!IsValidSmartLookGuideOwner(caller, waitForCallerVocalize))
+    {
+        return;
+    }
+
+    StartSmartLookBotGuidesForAllBots(
+        caller,
+        INVALID_ENT_REFERENCE,
+        targetPosition,
+        waitForCallerVocalize
+    );
+}
+
+void StartSmartLookBotGuidesForAllBots(
+    int caller,
+    int targetRef,
+    const float targetPosition[3],
+    bool waitForCallerVocalize
+)
+{
+    if (!IsValidSmartLookGuideOwner(caller, waitForCallerVocalize))
+    {
+        return;
+    }
+
+    // SmartLook now broadcasts to every available living Survivor bot.
+    // A bot already reviving someone is considered busy and ignores it.
+    for (int bot = 1; bot <= MaxClients; bot++)
+    {
+        if (!CanBotAcceptPositionGuide(bot))
+        {
+            continue;
+        }
+
+        if (waitForCallerVocalize)
+        {
+            StartBotPositionGuide(
+                bot,
+                caller,
+                targetRef,
+                targetPosition,
+                true,
+                BotPositionGuide_Inspect,
+                g_sLookGuideAckVocalize,
+                g_sLookGuideTargetVocalize,
+                g_sLookGuideEmptyVocalize,
+                g_sLookGuideFailVocalize
+            );
+        }
+        else
+        {
+            StartBotPositionGuide(
+                bot,
+                caller,
+                targetRef,
+                targetPosition,
+                false,
+                BotPositionGuide_Inspect,
+                g_sSprayGuideAckVocalize,
+                g_sSprayGuideTargetVocalize,
+                g_sSprayGuideEmptyVocalize,
+                g_sSprayGuideFailVocalize
+            );
+        }
+    }
+}
+
+void StartComeToCallerBotPositionGuides(int caller)
+{
+    if (!IsSmartLookGuideCaller(caller))
+    {
+        return;
+    }
+
+    int targetRef = EntIndexToEntRef(caller);
+    if (targetRef == INVALID_ENT_REFERENCE)
+    {
+        return;
+    }
+
+    float targetPosition[3];
+    GetClientAbsOrigin(caller, targetPosition);
+
+    // Help Me is an explicit team call, so every available living Survivor
+    // bot may respond. Bots already reviving somebody ignore it.
+    for (int bot = 1; bot <= MaxClients; bot++)
+    {
+        if (!CanBotAcceptPositionGuide(bot))
+        {
+            continue;
+        }
+
+        StartBotPositionGuide(
+            bot,
+            caller,
+            targetRef,
+            targetPosition,
+            true,
+            BotPositionGuide_ComeToCaller,
+            g_sComeGuideAckVocalize,
+            g_sComeGuideTargetVocalize,
+            g_sComeGuideEmptyVocalize,
+            g_sComeGuideFailVocalize
+        );
+    }
+}
+
+void StartBotPositionGuide(
+    int bot,
+    int caller,
+    int targetRef,
+    const float targetPosition[3],
+    bool waitForCallerVocalize,
+    BotPositionGuidePurpose purpose,
+    const char[] ackVocalize,
+    const char[] targetSuccessVocalize,
+    const char[] emptySuccessVocalize,
+    const char[] failureVocalize
+)
+{
+    if (!CanBotAcceptPositionGuide(bot))
+    {
+        return;
+    }
+
+    StopBotPositionGuide(bot, true);
+
+    g_iSmartLookGuideGeneration[bot]++;
+    int generation = g_iSmartLookGuideGeneration[bot];
+
+    g_iSmartLookGuideOwnerUserId[bot] = GetClientUserId(caller);
+    g_iSmartLookGuideOwnerMarkerGeneration[bot] =
+        g_iClientMarkerGeneration[caller];
+    g_iSmartLookGuideTargetRef[bot] = targetRef;
+
+    g_fSmartLookGuideWorldPosition[bot][0] = targetPosition[0];
+    g_fSmartLookGuideWorldPosition[bot][1] = targetPosition[1];
+    g_fSmartLookGuideWorldPosition[bot][2] = targetPosition[2];
+
+    // Do not answer immediately. The human's SmartLook vocalize is allowed to
+    // finish first. Movement time also does not start counting yet.
+    g_fSmartLookGuideStartTime[bot] = 0.0;
+    g_fBotPositionGuideNextRefresh[bot] = 0.0;
+    g_iBotPositionGuidePurpose[bot] = purpose;
+    g_bSmartLookGuideWaitForCallerVocalize[bot] =
+        waitForCallerVocalize;
+
+    strcopy(
+        g_sBotPositionGuideAck[bot],
+        sizeof(g_sBotPositionGuideAck[]),
+        ackVocalize
+    );
+    strcopy(
+        g_sBotPositionGuideTargetSuccess[bot],
+        sizeof(g_sBotPositionGuideTargetSuccess[]),
+        targetSuccessVocalize
+    );
+    strcopy(
+        g_sBotPositionGuideEmptySuccess[bot],
+        sizeof(g_sBotPositionGuideEmptySuccess[]),
+        emptySuccessVocalize
+    );
+    strcopy(
+        g_sBotPositionGuideFailure[bot],
+        sizeof(g_sBotPositionGuideFailure[]),
+        failureVocalize
+    );
+
+    g_iSmartLookGuidePhase[bot] = SmartLookGuide_WaitCallerVocalize;
+
+    DataPack pack;
+
+    CreateDataTimer(
+        g_fSmartLookBotGuideCheckInterval,
+        Timer_BotPositionGuide,
+        pack,
+        TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE
+    );
+
+    pack.WriteCell(GetClientUserId(bot));
+    pack.WriteCell(generation);
+}
+
+public Action Timer_BotPositionGuide(Handle timer, DataPack pack)
+{
+    pack.Reset();
+
+    int bot = GetClientOfUserId(pack.ReadCell());
+    int generation = pack.ReadCell();
+
+    if (!RunBotPositionGuideStep(bot, generation))
+    {
+        return Plugin_Stop;
+    }
+
+    return Plugin_Continue;
+}
+
+bool RunBotPositionGuideStep(int bot, int generation)
+{
+    if (!IsSmartLookGuideBot(bot)
+        || g_iSmartLookGuideGeneration[bot] != generation)
+    {
+        return false;
+    }
+
+    // Reviving somebody always has priority over optional SmartLook/Help
+    // movement. If a revive starts after this guide was accepted, release the
+    // MOVE order immediately and let the native revive continue untouched.
+    if (IsBotRevivingSomeone(bot))
+    {
+        StopBotPositionGuide(bot, true);
+        return false;
+    }
+
+    int caller = GetClientOfUserId(g_iSmartLookGuideOwnerUserId[bot]);
+    if (!IsValidSmartLookGuideOwner(
+            caller,
+            g_bSmartLookGuideWaitForCallerVocalize[bot])
+        || g_iClientMarkerGeneration[caller]
+            != g_iSmartLookGuideOwnerMarkerGeneration[bot])
+    {
+        StopBotPositionGuide(bot, true);
+        return false;
+    }
+
+    float targetPosition[3];
+    int targetEntity = INVALID_ENT_REFERENCE;
+
+    if (g_iSmartLookGuideTargetRef[bot] != INVALID_ENT_REFERENCE)
+    {
+        targetEntity =
+            EntRefToEntIndex(g_iSmartLookGuideTargetRef[bot]);
+
+        if (targetEntity == INVALID_ENT_REFERENCE
+            || !IsUsableEntity(targetEntity))
+        {
+            DebugLog(
+                "Guide target vanished/invalid for bot=%N targetRef=%d; stopping guide.",
+                bot,
+                g_iSmartLookGuideTargetRef[bot]
+            );
+            StopBotPositionGuide(bot, true);
+            return false;
+        }
+
+        if (g_iBotPositionGuidePurpose[bot] == BotPositionGuide_ComeToCaller)
+        {
+            if (targetEntity > MaxClients
+                || !IsClientInGame(targetEntity)
+                || !IsPlayerAlive(targetEntity)
+                || GetClientTeam(targetEntity) != 2)
+            {
+                StopBotPositionGuide(bot, true);
+                return false;
+            }
+
+            GetClientAbsOrigin(targetEntity, targetPosition);
+        }
+        else if (!GetEntityAimPosition(targetEntity, targetPosition))
+        {
+            StopBotPositionGuide(bot, true);
+            return false;
+        }
+    }
+    else
+    {
+        targetPosition[0] = g_fSmartLookGuideWorldPosition[bot][0];
+        targetPosition[1] = g_fSmartLookGuideWorldPosition[bot][1];
+        targetPosition[2] = g_fSmartLookGuideWorldPosition[bot][2];
+    }
+
+    if (g_iSmartLookGuidePhase[bot]
+        == SmartLookGuide_WaitCallerVocalize)
+    {
+        // SmartLook's command listener runs before the player's scene is fully
+        // established, so this repeating timer gives Scene Processor time to
+        // observe it and then waits until the actor is genuinely free.
+        if (g_bSmartLookGuideWaitForCallerVocalize[bot]
+            && IsActorBusy(caller))
+        {
+            return true;
+        }
+
+        // Do not start a forced MOVE while this bot is already speaking.
+        if (IsActorBusy(bot))
+        {
+            return true;
+        }
+
+        if (g_iBotPositionGuidePurpose[bot] == BotPositionGuide_Inspect)
+        {
+            MakeSingleSurvivorBotLookAtMarker(bot, targetPosition);
+        }
+
+        VocalizePositionGuideBot(
+            bot,
+            g_sBotPositionGuideAck[bot]
+        );
+        g_iSmartLookGuidePhase[bot] = SmartLookGuide_WaitBotYes;
+        return true;
+    }
+
+    if (g_iSmartLookGuidePhase[bot] == SmartLookGuide_WaitBotYes)
+    {
+        // The profile-specific acknowledgement must finish before movement.
+        if (IsActorBusy(bot))
+        {
+            return true;
+        }
+
+        if (g_iBotPositionGuidePurpose[bot] == BotPositionGuide_Inspect)
+        {
+            MakeSingleSurvivorBotLookAtMarker(bot, targetPosition);
+        }
+
+        return BeginBotPositionGuideMovement(
+            bot,
+            targetEntity,
+            targetPosition
+        );
+    }
+
+    if (g_iSmartLookGuidePhase[bot] == SmartLookGuide_Moving)
+    {
+        bool isHelp =
+            g_iBotPositionGuidePurpose[bot] == BotPositionGuide_ComeToCaller;
+
+        // Inspect keeps the bot visually committed to the marked point.
+        // Help follows a moving player naturally without forcing view angles.
+        if (!isHelp)
+        {
+            MakeSingleSurvivorBotLookAtMarker(bot, targetPosition);
+        }
+
+        float botPosition[3];
+        GetClientAbsOrigin(bot, botPosition);
+
+        float targetDistance = GetVectorDistance(botPosition, targetPosition);
+        if (targetDistance <= g_fSmartLookBotGuideCloseDistance)
+        {
+            if (!isHelp)
+            {
+                DebugLog(
+                    "SmartLook arrival: bot=%N targetEnt=%d dist=%.1f <= %.1f; looking at ping and sending one native USE impulse.",
+                    bot,
+                    targetEntity,
+                    targetDistance,
+                    g_fSmartLookBotGuideCloseDistance
+                );
+            }
+
+            return CompleteBotPositionGuideAtTarget(
+                bot,
+                targetEntity,
+                targetPosition
+            );
+        }
+
+        float now = GetGameTime();
+
+        if ((now - g_fSmartLookGuideStartTime[bot])
+            >= g_fSmartLookBotGuideMaxDuration)
+        {
+            char failureVocalize[48];
+            strcopy(
+                failureVocalize,
+                sizeof(failureVocalize),
+                g_sBotPositionGuideFailure[bot]
+            );
+
+            StopBotPositionGuide(bot, true);
+
+            VocalizePositionGuideEndLine(bot, failureVocalize);
+            return false;
+        }
+
+        // Help's target can move. Refresh only twice per second instead of
+        // hammering CommandABot every 0.1-second guide tick.
+        if (isHelp
+            && now >= g_fBotPositionGuideNextRefresh[bot])
+        {
+            CommandSurvivorBotMoveToPoint(bot, targetPosition);
+            g_fBotPositionGuideNextRefresh[bot] =
+                now + g_fBotPositionGuideRefreshInterval;
+        }
+
+        // Visible combat is enough to abandon optional inspection.
+        // Help intentionally does not cancel merely because the caller or
+        // another Survivor becomes incapacitated -- that is what Help is for.
+        if (BotHasVisibleThreats(bot)
+            || (!isHelp && AnySurvivorNeedsImmediateHelp()))
+        {
+            StopBotPositionGuide(bot, true);
+            return false;
+        }
+
+        return true;
+    }
+
+    if (g_iSmartLookGuidePhase[bot]
+        == SmartLookGuide_WaitSuccessVocalize)
+    {
+        bool inspectGuide =
+            g_iBotPositionGuidePurpose[bot] == BotPositionGuide_Inspect;
+
+        // Inspection keeps the bot aimed at the exact marked point throughout
+        // the USE-confirmation wait and the eventual success vocalizer.
+        // Come-to-caller does not force view angles.
+        if (inspectGuide)
+        {
+            MakeSingleSurvivorBotLookAtMarker(bot, targetPosition);
+        }
+
+        // Empty/world-point Inspect deliberately delays PlayerAreaClear for a
+        // fraction of a second after the USE tap. If announce-style button or
+        // progression confirmation arrives first, StopGuidesForBotProgressionUse
+        // stops every guide and gives the confirmed bot PlayerEmphaticGo.
+        if (inspectGuide && g_fSmartLookUseResultDeadline[bot] > 0.0)
+        {
+            if (GetGameTime() < g_fSmartLookUseResultDeadline[bot])
+            {
+                return true;
+            }
+
+            g_fSmartLookUseResultDeadline[bot] = 0.0;
+
+            DebugLog(
+                "SmartLook USE confirmation timeout: bot=%N no progression confirmation -> normal empty success vocalizer=%s.",
+                bot,
+                g_sBotPositionGuideEmptySuccess[bot]
+            );
+
+            VocalizePositionGuideEndLine(
+                bot,
+                g_sBotPositionGuideEmptySuccess[bot]
+            );
+            return true;
+        }
+
+        if (IsActorBusy(bot))
+        {
+            return true;
+        }
+
+        bool attackTarget =
+            inspectGuide && IsNormalSpecialInfected(targetEntity);
+
+        StopBotPositionGuide(bot, true);
+
+        if (attackTarget)
+        {
+            CommandSurvivorBotAttackTarget(bot, targetEntity);
+        }
+
+        return false;
+    }
+
+    StopBotPositionGuide(bot, true);
+    return false;
+}
+
+bool BeginBotPositionGuideMovement(
+    int bot,
+    int targetEntity,
+    const float targetPosition[3]
+)
+{
+    float botPosition[3];
+    GetClientAbsOrigin(bot, botPosition);
+
+    float initialDistance = GetVectorDistance(botPosition, targetPosition);
+    if (initialDistance <= g_fSmartLookBotGuideCloseDistance)
+    {
+        if (g_iBotPositionGuidePurpose[bot] == BotPositionGuide_Inspect)
+        {
+            DebugLog(
+                "SmartLook arrival: bot=%N already close targetEnt=%d dist=%.1f <= %.1f; looking at ping and sending one native USE impulse.",
+                bot,
+                targetEntity,
+                initialDistance,
+                g_fSmartLookBotGuideCloseDistance
+            );
+        }
+
+        return CompleteBotPositionGuideAtTarget(
+            bot,
+            targetEntity,
+            targetPosition
+        );
+    }
+
+    bool isHelp =
+        g_iBotPositionGuidePurpose[bot] == BotPositionGuide_ComeToCaller;
+
+    if (BotHasVisibleThreats(bot)
+        || (!isHelp && AnySurvivorNeedsImmediateHelp()))
+    {
+        StopBotPositionGuide(bot, true);
+        return false;
+    }
+
+    CommandSurvivorBotMoveToPoint(bot, targetPosition);
+
+    float now = GetGameTime();
+
+    g_bSmartLookGuideMoveActive[bot] = true;
+    g_fSmartLookGuideStartTime[bot] = now;
+    g_fBotPositionGuideNextRefresh[bot] =
+        now + g_fBotPositionGuideRefreshInterval;
+    g_iSmartLookGuidePhase[bot] = SmartLookGuide_Moving;
+
+    return true;
+}
+
+bool CompleteBotPositionGuideAtTarget(
+    int bot,
+    int targetEntity,
+    const float targetPosition[3]
+)
+{
+    BeginBotPositionGuideSuccessVocalize(
+        bot,
+        targetEntity,
+        targetPosition
+    );
+    return true;
+}
+
+void StartSmartLookNativeUse(
+    int bot,
+    const float targetPosition[3]
+)
+{
+    if (!IsSmartLookGuideBot(bot)
+        || g_iBotPositionGuidePurpose[bot] != BotPositionGuide_Inspect)
+    {
+        return;
+    }
+
+    float botPosition[3];
+    float eyePosition[3];
+    GetClientAbsOrigin(bot, botPosition);
+    GetClientEyePosition(bot, eyePosition);
+
+    float originDistance = GetVectorDistance(botPosition, targetPosition);
+    float eyeDistance = GetVectorDistance(eyePosition, targetPosition);
+
+    // Queue one native USE tap. OnPlayerRunCmd consumes this flag on the next
+    // command frame and injects IN_USE exactly once. The engine itself decides
+    // what the bot is actually looking at / can use.
+    g_bSmartLookForceUseActive[bot] = true;
+
+    DebugLog(
+        "SmartLook USE queued: bot=%N originDist=%.1f eyeDist=%.1f one-frame impulse target=(%.1f %.1f %.1f).",
+        bot,
+        originDistance,
+        eyeDistance,
+        targetPosition[0],
+        targetPosition[1],
+        targetPosition[2]
+    );
+}
+
+void BeginBotPositionGuideSuccessVocalize(
+    int bot,
+    int targetEntity,
+    const float targetPosition[3]
+)
+{
+    bool hadRealTarget =
+        targetEntity != INVALID_ENT_REFERENCE
+        && targetEntity > 0
+        && IsUsableEntity(targetEntity);
+
+    // LOS has been acquired. Release any active MOVE order, but deliberately
+    // keep the guide/timer alive until the automatic vocal scene is finished.
+    if (g_bSmartLookGuideMoveActive[bot])
+    {
+        ResetSurvivorBotCommand(bot);
+        g_bSmartLookGuideMoveActive[bot] = false;
+    }
+
+    bool inspectGuide =
+        g_iBotPositionGuidePurpose[bot] == BotPositionGuide_Inspect;
+
+    if (inspectGuide)
+    {
+        MakeSingleSurvivorBotLookAtMarker(bot, targetPosition);
+    }
+
+    // Set the phase before any interaction/vocalization. Scene Processor can
+    // observe a PerformSceneEx immediately, and progression outputs can also
+    // arrive immediately after the one-frame USE command.
+    g_iSmartLookGuidePhase[bot] =
+        SmartLookGuide_WaitSuccessVocalize;
+
+    if (inspectGuide && !hadRealTarget)
+    {
+        // World-point Inspect is the path used by map buttons whose visible
+        // model is not itself the usable entity. Tap native USE once, then wait
+        // briefly before saying AreaClear. A confirmed progression interaction
+        // during this window replaces AreaClear with PlayerEmphaticGo.
+        g_fSmartLookUseResultDeadline[bot] =
+            GetGameTime() + g_fSmartLookBotUseConfirmWindow;
+
+        StartSmartLookNativeUse(bot, targetPosition);
+
+        DebugLog(
+            "SmartLook empty/world USE pending: bot=%N waiting %.2fs for progression confirmation before fallback vocalizer=%s.",
+            bot,
+            g_fSmartLookBotUseConfirmWindow,
+            g_sBotPositionGuideEmptySuccess[bot]
+        );
+        return;
+    }
+
+    g_fSmartLookUseResultDeadline[bot] = 0.0;
+
+    // Real entity targets keep their existing immediate success behavior.
+    VocalizePositionGuideSuccess(bot, hadRealTarget);
+}
+
+void MakeSingleSurvivorBotLookAtMarker(
+    int bot,
+    const float markerPosition[3]
+)
+{
+    if (!IsSmartLookGuideBot(bot))
+    {
+        return;
+    }
+
+    float eyePosition[3];
+    float direction[3];
+    float lookAngles[3];
+
+    GetClientEyePosition(bot, eyePosition);
+    MakeVectorFromPoints(eyePosition, markerPosition, direction);
+
+    if (GetVectorLength(direction) <= 1.0)
+    {
+        return;
+    }
+
+    GetVectorAngles(direction, lookAngles);
+    lookAngles[2] = 0.0;
+
+    TeleportEntity(bot, NULL_VECTOR, lookAngles, NULL_VECTOR);
+}
+
+void VocalizePositionGuideSuccess(int bot, bool hasRealTarget)
+{
+    if (hasRealTarget)
+    {
+        VocalizePositionGuideEndLine(
+            bot,
+            g_sBotPositionGuideTargetSuccess[bot]
+        );
+        return;
+    }
+
+    VocalizePositionGuideEndLine(
+        bot,
+        g_sBotPositionGuideEmptySuccess[bot]
+    );
+}
+
+void VocalizePositionGuideEndLine(int bot, const char[] concept)
+{
+    if (!IsSmartLookGuideBot(bot) || concept[0] == '\0')
+    {
+        return;
+    }
+
+    // OnSceneStageChanged fires from PerformSceneEx. Mark only this next
+    // scene-start as expected so the remaining guided bots keep moving.
+    g_bBotPositionGuideIgnoreNextEndScene[bot] = true;
+    VocalizePositionGuideBot(bot, concept);
+}
+
+void VocalizePositionGuideBot(int bot, const char[] concept)
+{
+    if (!IsSmartLookGuideBot(bot) || concept[0] == '\0')
+    {
+        return;
+    }
+
+    PerformSceneEx(
+        bot,
+        concept,
+        "",
+        DEFAULT_SCENE_PREDELAY,
+        DEFAULT_SCENE_PITCH,
+        SCENE_INITIATOR_PLUGIN
+    );
+}
+
+void CommandSurvivorBotMoveToPoint(
+    int bot,
+    const float position[3]
+)
+{
+    if (!IsSmartLookGuideBot(bot))
+    {
+        return;
+    }
+
+    char script[256];
+    Format(
+        script,
+        sizeof(script),
+        "CommandABot({cmd=1,bot=GetPlayerFromUserID(%d),pos=Vector(%f,%f,%f)})",
+        GetClientUserId(bot),
+        position[0],
+        position[1],
+        position[2]
+    );
+
+    SetVariantString(script);
+    AcceptEntityInput(bot, "RunScriptCode");
+}
+
+void ResetSurvivorBotCommand(int bot)
+{
+    if (bot <= 0
+        || bot > MaxClients
+        || !IsClientInGame(bot)
+        || !IsFakeClient(bot))
+    {
+        return;
+    }
+
+    char script[128];
+    Format(
+        script,
+        sizeof(script),
+        "CommandABot({cmd=3,bot=GetPlayerFromUserID(%d)})",
+        GetClientUserId(bot)
+    );
+
+    SetVariantString(script);
+    AcceptEntityInput(bot, "RunScriptCode");
+}
+
+void StopBotPositionGuide(int bot, bool resetMove)
+{
+    if (bot <= 0 || bot > MaxClients)
+    {
+        return;
+    }
+
+    if (resetMove && g_bSmartLookGuideMoveActive[bot])
+    {
+        ResetSurvivorBotCommand(bot);
+    }
+
+    g_bSmartLookGuideMoveActive[bot] = false;
+
+    // Cancel a queued one-frame USE impulse if the guide is interrupted before
+    // the bot's next command frame.
+    g_bSmartLookForceUseActive[bot] = false;
+    g_fSmartLookUseResultDeadline[bot] = 0.0;
+
+    g_iSmartLookGuideGeneration[bot]++;
+    g_iSmartLookGuideOwnerUserId[bot] = 0;
+    g_iSmartLookGuideOwnerMarkerGeneration[bot] = 0;
+    g_iSmartLookGuideTargetRef[bot] = INVALID_ENT_REFERENCE;
+    g_fSmartLookGuideStartTime[bot] = 0.0;
+    g_fBotPositionGuideNextRefresh[bot] = 0.0;
+    g_iBotPositionGuidePurpose[bot] = BotPositionGuide_None;
+    g_bSmartLookGuideWaitForCallerVocalize[bot] = false;
+    g_bBotPositionGuideIgnoreNextEndScene[bot] = false;
+    g_iSmartLookGuidePhase[bot] = SmartLookGuide_None;
+
+    g_sBotPositionGuideAck[bot][0] = '\0';
+    g_sBotPositionGuideTargetSuccess[bot][0] = '\0';
+    g_sBotPositionGuideEmptySuccess[bot][0] = '\0';
+    g_sBotPositionGuideFailure[bot][0] = '\0';
+
+    g_fSmartLookGuideWorldPosition[bot][0] = 0.0;
+    g_fSmartLookGuideWorldPosition[bot][1] = 0.0;
+    g_fSmartLookGuideWorldPosition[bot][2] = 0.0;
+}
+
 bool IsNormalSpecialInfected(int entity)
 {
     if (entity <= 0
@@ -1970,10 +3668,8 @@ bool CommandSurvivorBotAttackTarget(int bot, int target)
     return true;
 }
 
-void MakeSurvivorBotsLookAtMarker(const float markerPosition[3], int attackTarget)
+void MakeSurvivorBotsLookAtMarker(const float markerPosition[3])
 {
-    bool shouldAttack = IsNormalSpecialInfected(attackTarget);
-
     for (int bot = 1; bot <= MaxClients; bot++)
     {
         if (!IsClientInGame(bot)
@@ -2000,16 +3696,9 @@ void MakeSurvivorBotsLookAtMarker(const float markerPosition[3], int attackTarge
         GetVectorAngles(direction, lookAngles);
         lookAngles[2] = 0.0;
 
-        // Rotate only. No origin or velocity is supplied, so ordinary markers
-        // still do not make the bot move or follow the marked position.
+        // Generic marker looking is look-only. Attack orders are issued only
+        // after the bot completes the automatic SmartLook interaction.
         TeleportEntity(bot, NULL_VECTOR, lookAngles, NULL_VECTOR);
-
-        // Normal Special Infected get an actual L4D2 bot attack order.
-        // Tank, Witch, items, players and world markers remain look-only.
-        if (shouldAttack)
-        {
-            CommandSurvivorBotAttackTarget(bot, attackTarget);
-        }
     }
 }
 
@@ -2058,8 +3747,6 @@ void CreateDistanceScaledEntityMarkerSprites(int markerOwner, int entity)
         return;
     }
 
-    MakeSurvivorBotsLookAtMarker(position, entity);
-
     for (int recipient = 1; recipient <= MaxClients; recipient++)
     {
         if (!IsSpriteRecipient(recipient))
@@ -2085,7 +3772,7 @@ void CreateFixedScaleClientMarkerSprites(
         return;
     }
 
-    MakeSurvivorBotsLookAtMarker(position, -1);
+    MakeSurvivorBotsLookAtMarker(position);
 
     for (int recipient = 1; recipient <= MaxClients; recipient++)
     {
@@ -2224,6 +3911,19 @@ int CreateAttachedArrowSprite(
     return INVALID_ENT_REFERENCE;
 }
 
+void GetWorldMarkerPosition(
+    const float hitPosition[3],
+    const float hitNormal[3],
+    float position[3]
+)
+{
+    float offset = 6.0;
+
+    position[0] = hitPosition[0] + hitNormal[0] * offset;
+    position[1] = hitPosition[1] + hitNormal[1] * offset;
+    position[2] = hitPosition[2] + hitNormal[2] * offset + g_fSpriteHeight;
+}
+
 void CreateDistanceScaledWorldMarkerSprites(
     int markerOwner,
     const float hitPosition[3],
@@ -2231,13 +3931,7 @@ void CreateDistanceScaledWorldMarkerSprites(
 )
 {
     float position[3];
-    float offset = 6.0;
-
-    position[0] = hitPosition[0] + hitNormal[0] * offset;
-    position[1] = hitPosition[1] + hitNormal[1] * offset;
-    position[2] = hitPosition[2] + hitNormal[2] * offset + g_fSpriteHeight;
-
-    MakeSurvivorBotsLookAtMarker(position, -1);
+    GetWorldMarkerPosition(hitPosition, hitNormal, position);
 
     // Empty/world-point SmartLook uses the original shared-sprite behavior:
     // one sprite for everybody, sized once from the caller's point of view.
@@ -2880,6 +4574,27 @@ bool TryUseSharedPlayerChatCooldown(int client)
     return true;
 }
 
+public Action Command_VocalizeDebug(int client, int args)
+{
+    g_bDebug = !g_bDebug;
+
+    if (client > 0)
+    {
+        ReplyToCommand(
+            client,
+            "[RBS VOCALIZE DEBUG] Debug %s.",
+            g_bDebug ? "enabled" : "disabled"
+        );
+    }
+
+    PrintToServer(
+        "[RBS VOCALIZE DEBUG] Debug %s.",
+        g_bDebug ? "enabled" : "disabled"
+    );
+
+    return Plugin_Handled;
+}
+
 void DebugLog(const char[] format, any ...)
 {
     if (!g_bDebug)
@@ -2889,5 +4604,5 @@ void DebugLog(const char[] format, any ...)
 
     char buffer[256];
     VFormat(buffer, sizeof(buffer), format, 2);
-    PrintToServer("[l4d2_morevocalize] %s", buffer);
+    PrintToServer("[RBS VOCALIZE] %s", buffer);
 }

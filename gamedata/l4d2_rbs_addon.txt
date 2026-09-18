@@ -1,0 +1,118 @@
+"Games"
+{
+    "left4dead2"
+    {
+        "Addresses"
+        {
+            "s_vecAddonMetadata"
+            {
+                "linux"
+                {
+                    "signature"    "s_vecAddonMetadata"
+                }
+                "windows"
+                {
+                    "signature"    "show_addon_metadata"
+                    "read"         "49"
+                }
+            }
+        }
+
+        "Signatures"
+        {
+            "CMatchExtL4D::ParseMissionFromFile"
+            {
+                "library"    "matchmaking_ds"
+                "linux"      "@_ZN12CMatchExtL4D20ParseMissionFromFileEPKcby"
+                "windows"    "\x55\x8B\xEC\x81\xEC\x64\x04\x00\x00"
+            }
+
+            "KeyValues::GetString"
+            {
+                "library"    "matchmaking_ds"
+                "linux"      "@_ZN9KeyValues9GetStringEPKcS1_"
+                "windows"    "\x55\x8B\xEC\x81\xEC\x44\x02\x00\x00\xA1\x2A\x2A\x2A\x2A\x33\xC5\x89\x45\xFC\x53"
+            }
+
+            "s_vecAddonMetadata"
+            {
+                "library"    "engine"
+                "linux"      "@_ZL18s_vecAddonMetadata"
+            }
+
+            "show_addon_metadata"
+            {
+                "library"    "engine"
+                "windows"    "\x83\x3D\x2A\x2A\x2A\x2A\x00\x53\x56\x8B\x35\x2A\x2A\x2A\x2A"
+            }
+        }
+
+        "Functions"
+        {
+            "KeyValues::GetString"
+            {
+                "signature"    "KeyValues::GetString"
+                "callconv"     "thiscall"
+                "return"       "charptr"
+                "this"         "address"
+                "arguments"
+                {
+                    "src"
+                    {
+                        "type"    "charptr"
+                    }
+                    "dest"
+                    {
+                        "type"    "charptr"
+                    }
+                }
+            }
+
+            "CMatchExtL4D::ParseMissionFromFile"
+            {
+                "signature"    "CMatchExtL4D::ParseMissionFromFile"
+                "callconv"     "thiscall"
+                "return"       "int"
+                "this"         "address"
+                "arguments"
+                {
+                    "linux"
+                    {
+                        "src"
+                        {
+                            "type"    "charptr"
+                        }
+                        "a1"
+                        {
+                            "type"    "int"
+                        }
+                        "a2"
+                        {
+                            "type"    "int"
+                        }
+                    }
+
+                    "windows"
+                    {
+                        "src"
+                        {
+                            "type"    "charptr"
+                        }
+                        "a3"
+                        {
+                            "type"    "charptr"
+                        }
+                        "a1"
+                        {
+                            "type"    "int"
+                        }
+                        "a2"
+                        {
+                            "type"    "int"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
