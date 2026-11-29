@@ -13,43 +13,12 @@
  * 7. Keep player-facing text localized in English, Spanish and Portuguese.
  * 8. Read each client's current SourceMod language whenever a message needs it.
  * 9. Keep the L4D chat color formatting established by the original announce plugin.
- * 10. Own the saferoom-exit membership roster and resolve all roster player data through l4d2_rbs_pdata.
+ * 10. Do not own the saferoom-exit membership roster; l4d2_rbs_motd owns that behavior.
  */
 
-// Version 1.34 - Ignore fake clients in disconnect handling so zombie bot churn is not written to the announce audit log.
-// Version 1.32 - Fix connect/disconnect chat formatting after GeoIP fields were removed from player-facing messages.
-// Version 1.31 - Remove all GeoIP/location information from player-facing chat while keeping pdata and audit-log location data unchanged.
-// Version 1.30 - Show empty GeoIP fields instead of question marks, format connect/disconnect location fields with dashes, and display unavailable average ping as 0ms.
-// Version 1.29 - Delay connection announcements by five seconds and show pdata average ping and GeoIP names on connect/disconnect, plus live ping and region/country on the TAB roster.
-// Version 1.28 - Move the saferoom-exit membership roster from MOTD into announce using pdata only.
-// Version 1.27 - Played the chat notification sound for the client opening the TAB roster and restored the one-second hold time.
-// Version 1.26 - Fixed native pills/adrenaline handoff detection using L4D2 award events.
-// Version 1.25 - Increased the scoreboard TAB hold time to 1.5 seconds.
-// Version 1.24 - Added separate campaign announcements for giving pills and adrenaline.
-// Version 1.23 - Changed the scoreboard roster trigger to require holding TAB for one second.
-// Version 1.22 - Added normal self-heal, pills and adrenaline announcements with separate counters.
-// Version 1.21 - Added normal other-player heal announcements with a counter separate from high-health heals.
-// Version 1.20 - Announced revives and ledge saves of survivor bots by active players.
-// Version 1.19 - Omitted unavailable member ranks from roster and connection announcements.
-// Version 1.18 - Displayed unavailable member ranks as #last instead of the sentinel integer.
-// Version 1.17 - Sorted the scoreboard roster by membership, rank and player name.
-// Version 1.16 - Added player language and member rank to connection announcements.
-// Version 1.15 - Changed action counters to green and preserved them across maps in the same campaign.
-// Version 1.14 - Removed the unnecessary chat-color mode from round counter formatting.
-// Version 1.13 - Applied olive highlighting to every per-round action counter.
-// Version 1.12 - Highlighted the first per-round action count with green.
-// Version 1.11 - Replaced connection status details with localized sentence-style notices.
-// Version 1.10 - Removed rank padding and omitted the rank field for non-members.
-// Version 1.09 - Replaced numeric zero padding with left spaces while keeping the rank green.
-// Version 1.08 - Highlighted the rank prefix and padding with olive while keeping rank digits default.
-// Version 1.07 - Kept rank padding in default color and highlighted only rank digits with olive.
-// Version 1.06 - Fixed roster team color by using a single team-color transition per line.
-// Version 1.05 - Highlighted significant roster rank digits while leaving zero padding unhighlighted.
-// Version 1.04 - Padded roster ranks and removed the non-member points label.
-// Version 1.03 - Unified roster formatting with rank and points display variables.
-// Version 1.02 - Combined roster details into one line and removed connection time.
-// Version 1.01 - Added localized member rank and points to the scoreboard roster.
-// Version 1.00 - Initial RBS announce release using l4d2_rbs_pdata for ping.
+// Version 1.39 - Display raw item classnames in external item-giving announcements; remove item-name translation table.
+// Version 1.38 - Add RBS_AnnounceItemGive native for localized item-giving announcements from other plugins.
+// Version 1.37 - Remove obsolete roster-only helper functions after saferoom roster ownership moved to l4d2_rbs_motd.
 
 #include <sourcemod>
 #include <sdktools>
@@ -60,7 +29,7 @@
 // Left 4 DHooks runtime native. The forward is discovered by name.
 native float L4D_GetTempHealth(int client);
 
-#define PLUGIN_VERSION "1.33"
+#define PLUGIN_VERSION "1.39"
 
 #define TEAM_SURVIVOR  2
 #define TEAM_INFECTED  3
@@ -103,7 +72,7 @@ native float L4D_GetTempHealth(int client);
 #define AFK_ATTRIBUTION_DURATION 10.0
 #define PLAYER_LIST_SCOREBOARD_HOLD_TIME 1.0
 #define CONNECTION_ANNOUNCEMENT_DELAY 5.0
-#define PLAYER_LIST_SEPARATOR_LENGTH 78
+#define SOUND_CHAT_MESSAGE "UI/beepclear.wav"
 #define SOUND_CHAT_MESSAGE_DOWNLOAD "sound/rbs/rbs-msn-message.mp3"
 #define SOUND_CHAT_MESSAGE_PLAY "rbs/rbs-msn-message.mp3"
 #define DELAYED_DAMAGE_ATTRIBUTION_DURATION 10.0
@@ -136,27 +105,6 @@ enum AnnouncementLanguage
     Language_Count
 };
 
-
-char g_sSaferoomRosterNonMembersLabel[Language_Count][64] =
-{
-    "Not members:",
-    "Não membros:",
-    "No miembros:"
-};
-
-char g_sSaferoomRosterThanks[Language_Count][160] =
-{
-    "\x05[RBS ANNOUNCE]\x01 \x03Thank you for being a member!\x01",
-    "\x05[RBS ANNOUNCE]\x01 \x03Obrigado por ser membro!\x01",
-    "\x05[RBS ANNOUNCE]\x01 \x03¡Gracias por ser miembro!\x01"
-};
-
-char g_sSaferoomRosterBenefits[Language_Count][192] =
-{
-    "\x05[RBS ANNOUNCE]\x01 Join the group for \x03rank, voting and friendly-fire protection\x01!",
-    "\x05[RBS ANNOUNCE]\x01 Entre no grupo para ter \x03rank, votação e proteção contra fogo amigo\x01!",
-    "\x05[RBS ANNOUNCE]\x01 Entra al grupo para obtener \x03rango, votación y protección contra fuego amigo\x01!"
-};
 
 enum AnnouncementId
 {
@@ -312,6 +260,17 @@ char g_sAnnouncement[Announcement_Count][Language_Count][MAX_TRANSLATION_LENGTH]
     { "\x05%s\x01 gave \x05adrenaline\x01 to \x05%s\x01", "\x05%s\x01 deu \x05adrenalina\x01 para \x05%s\x01", "\x05%s\x01 le dio \x05adrenalina\x01 a \x05%s\x01" }
 };
 
+// Public API (caller declares):
+// native bool RBS_AnnounceItemGive(const char[] giverName, const char[] receiverName, const char[] itemClassname);
+// Call only after a successful transfer. Returns true if chat was broadcast.
+// Item classnames are displayed as supplied; only the sentence is localized.
+char g_sGivenItemMessage[Language_Count][MAX_TRANSLATION_LENGTH] =
+{
+    "gave \x05%s\x01 to \x05%s\x01",
+    "deu \x05%s\x01 para \x05%s\x01",
+    "le dio \x05%s\x01 a \x05%s\x01"
+};
+
 int g_iModelGasCan;
 int g_iModelPropane;
 
@@ -331,10 +290,6 @@ int g_iHealStartHealth[MAXPLAYERS + 1];
 float g_fHealStartedAt[MAXPLAYERS + 1];
 
 int g_iLastButtons[MAXPLAYERS + 1];
-float g_fScoreboardHeldAt[MAXPLAYERS + 1];
-bool g_bScoreboardRosterShownForHold[MAXPLAYERS + 1];
-bool g_bSaferoomExitSignaled;
-bool g_bSaferoomRosterBroadcast;
 float g_fLastUseCommandAt[MAXPLAYERS + 1];
 int g_iPendingItemHealth[MAXPLAYERS + 1];
 float g_fPendingItemAt[MAXPLAYERS + 1];
@@ -369,6 +324,7 @@ char g_bTankBiled[MAXPLAYERS + 1];
 
 char g_sAuditLogPath[PLATFORM_MAX_PATH];
 StringMap g_mCampaignActionCounts;
+StringMap g_mExternalItemGiveCooldowns;
 bool g_bContinueCampaignOnNextMap;
 bool g_bCampaignEnding;
 char g_sClientLogName[MAXPLAYERS + 1][MAX_NAME_LENGTH];
@@ -387,12 +343,16 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errorMa
         return APLRes_SilentFailure;
     }
 
+    RegPluginLibrary("l4d2_rbs_announce");
+    CreateNative("RBS_AnnounceItemGive", Native_AnnounceItemGive);
+
     return APLRes_Success;
 }
 
 public void OnPluginStart()
 {
     g_mCampaignActionCounts = new StringMap();
+    g_mExternalItemGiveCooldowns = new StringMap();
     BuildPath(Path_SM, g_sAuditLogPath, sizeof(g_sAuditLogPath), "logs/l4d2_rbs_announce.log");
 
     AddCommandListener(Command_LogChat, "say");
@@ -434,7 +394,6 @@ public void OnPluginStart()
     HookEventEx("tank_spawn", Event_TankSpawn, EventHookMode_Post);
     HookEventEx("player_use", Event_PlayerUse, EventHookMode_Post);
 
-    HookEventEx("player_left_start_area", Event_PlayerLeftStartArea, EventHookMode_PostNoCopy);
     HookEventEx("door_open", Event_DoorOpen, EventHookMode_Post);
     HookEventEx("door_close", Event_DoorClose, EventHookMode_Post);
 
@@ -483,6 +442,7 @@ public void OnPluginStart()
 public void OnPluginEnd()
 {
     delete g_mCampaignActionCounts;
+    delete g_mExternalItemGiveCooldowns;
 }
 
 public void OnMapStart()
@@ -591,8 +551,10 @@ public void OnEntityDestroyed(int entity)
 
 void ResetRuntimeState(bool preserveHooks)
 {
-    g_bSaferoomExitSignaled = false;
-    g_bSaferoomRosterBroadcast = false;
+    if (g_mExternalItemGiveCooldowns != null)
+    {
+        g_mExternalItemGiveCooldowns.Clear();
+    }
 
     g_iLastProgressionUserId = 0;
     g_fLastProgressionUseAt = 0.0;
@@ -628,8 +590,6 @@ void ResetClientState(int client)
     g_fHealStartedAt[client] = 0.0;
 
     g_iLastButtons[client] = 0;
-    g_fScoreboardHeldAt[client] = -1.0;
-    g_bScoreboardRosterShownForHold[client] = false;
     g_fLastUseCommandAt[client] = 0.0;
     g_iPendingItemHealth[client] = 0;
     g_fPendingItemAt[client] = 0.0;
@@ -744,20 +704,6 @@ void GetClientLanguageCode(int client, char[] buffer, int maxlen)
         sizeof(languageName));
 }
 
-void GetClientSteam2Id(int client, char[] buffer, int maxlen)
-{
-    if (client >= 1
-        && client <= MaxClients
-        && IsClientConnected(client)
-        && !IsFakeClient(client)
-        && GetClientAuthId(client, AuthId_Steam2, buffer, maxlen, false)
-        && buffer[0] != '\0')
-    {
-        return;
-    }
-
-    strcopy(buffer, maxlen, "STEAM_ID_PENDING");
-}
 
 void FormatMemberRankText(int rank, char[] buffer, int maxlen)
 {
@@ -949,459 +895,6 @@ public Action Timer_DelayedConnectionAnnouncement(Handle timer, any userId)
     return Plugin_Stop;
 }
 
-int GetClientPingMilliseconds(int client)
-{
-    int ping = RBSPData_GetPing(client);
-    return ping == RBS_PDATA_PING_UNAVAILABLE ? 0 : ping;
-}
-
-void BuildDashSeparator(int length, char[] buffer, int maxlen)
-{
-    if (maxlen <= 0)
-    {
-        return;
-    }
-
-    if (length < 1)
-    {
-        buffer[0] = '\0';
-        return;
-    }
-
-    if (length >= maxlen)
-    {
-        length = maxlen - 1;
-    }
-
-    for (int index = 0; index < length; index++)
-    {
-        buffer[index] = '-';
-    }
-    buffer[length] = '\0';
-}
-
-bool RosterPlayerComesBefore(
-    int firstPlayer,
-    bool firstMember,
-    int firstRank,
-    int secondPlayer,
-    bool secondMember,
-    int secondRank)
-{
-    if (firstMember != secondMember)
-    {
-        return firstMember;
-    }
-
-    if (firstMember && firstRank != secondRank)
-    {
-        return firstRank < secondRank;
-    }
-
-    char firstName[MAX_NAME_LENGTH];
-    char secondName[MAX_NAME_LENGTH];
-    GetClientName(firstPlayer, firstName, sizeof(firstName));
-    GetClientName(secondPlayer, secondName, sizeof(secondName));
-
-    int nameOrder = strcmp(firstName, secondName, false);
-    if (nameOrder != 0)
-    {
-        return nameOrder < 0;
-    }
-
-    return firstPlayer < secondPlayer;
-}
-
-void ShowPlayersInGame(int recipient)
-{
-    if (!IsHumanClient(recipient))
-    {
-        return;
-    }
-
-    // Use the known maximum-safe visible chat width as a fixed delimiter.
-    // This avoids proportional-font estimates and keeps every roster framed
-    // by the same 78-character line without wrapping the separator itself.
-    char separator[MAX_ANNOUNCEMENT_MESSAGE];
-    BuildDashSeparator(
-        PLAYER_LIST_SEPARATOR_LENGTH,
-        separator,
-        sizeof(separator));
-
-    int players[MAXPLAYERS + 1];
-    bool members[MAXPLAYERS + 1];
-    int ranks[MAXPLAYERS + 1];
-    int playerCount = 0;
-
-    for (int player = 1; player <= MaxClients; player++)
-    {
-        if (!IsHumanClient(player))
-        {
-            continue;
-        }
-
-        players[playerCount] = player;
-        members[playerCount] = RBSPData_IsMember(player);
-        ranks[playerCount] = members[playerCount]
-            ? RBSPData_GetRank(player)
-            : RBS_PDATA_RANK_UNAVAILABLE;
-        playerCount++;
-    }
-
-    for (int first = 0; first < playerCount - 1; first++)
-    {
-        for (int second = first + 1; second < playerCount; second++)
-        {
-            if (!RosterPlayerComesBefore(
-                    players[second],
-                    members[second],
-                    ranks[second],
-                    players[first],
-                    members[first],
-                    ranks[first]))
-            {
-                continue;
-            }
-
-            int playerSwap = players[first];
-            players[first] = players[second];
-            players[second] = playerSwap;
-
-            bool memberSwap = members[first];
-            members[first] = members[second];
-            members[second] = memberSwap;
-
-            int rankSwap = ranks[first];
-            ranks[first] = ranks[second];
-            ranks[second] = rankSwap;
-        }
-    }
-
-    CPrintToChat(recipient, "\x05%s\x01", separator);
-
-    for (int index = 0; index < playerCount; index++)
-    {
-        int player = players[index];
-        int ping = GetClientPingMilliseconds(player);
-
-        char languageCode[16];
-        GetClientLanguageCode(player, languageCode, sizeof(languageCode));
-
-        char steamId[32];
-        GetClientSteam2Id(player, steamId, sizeof(steamId));
-
-        char rankText[16];
-        char pointsText[32];
-        char pointsSeparator[2];
-
-        if (members[index])
-        {
-            FormatMemberRankText(ranks[index], rankText, sizeof(rankText));
-            Format(pointsText, sizeof(pointsText), "(%dpts)", RBSPData_GetPoints(player));
-            strcopy(pointsSeparator, sizeof(pointsSeparator), " ");
-        }
-        else
-        {
-            rankText[0] = '\0';
-            pointsText[0] = '\0';
-            pointsSeparator[0] = '\0';
-        }
-
-        CPrintToChatEx(
-            recipient,
-            player,
-            "%s{teamcolor}%N {default}%dms \x05%s\x01 %s%s\x05%s\x01",
-            rankText,
-            player,
-            ping,
-            languageCode,
-            steamId,
-            pointsSeparator,
-            pointsText);
-    }
-
-    CPrintToChat(recipient, "\x05%s\x01", separator);
-}
-
-
-void TryBroadcastSaferoomRoster(int client, int buttons, float vel[3])
-{
-    if (g_bSaferoomRosterBroadcast
-        || !g_bSaferoomExitSignaled
-        || !IsActiveHumanSurvivor(client)
-        || !DidClientStartMoving(buttons, vel)
-        || IsClientInsideSafeArea(client))
-    {
-        return;
-    }
-
-    g_bSaferoomRosterBroadcast = true;
-    BroadcastSaferoomMembershipRoster();
-
-    char identity[256];
-    GetClientLogIdentity(client, identity, sizeof(identity));
-    WriteAuditLog(
-        "SAFEROOM_ROSTER",
-        "%s triggered the saferoom-exit membership roster.",
-        identity);
-}
-
-void BroadcastSaferoomMembershipRoster()
-{
-    int players[MAXPLAYERS + 1];
-    bool members[MAXPLAYERS + 1];
-    int ranks[MAXPLAYERS + 1];
-    int playerCount = 0;
-    int memberCount = 0;
-    int nonMemberCount = 0;
-
-    for (int player = 1; player <= MaxClients; player++)
-    {
-        if (!IsHumanClient(player))
-        {
-            continue;
-        }
-
-        players[playerCount] = player;
-        members[playerCount] = RBSPData_IsMember(player);
-        ranks[playerCount] = members[playerCount]
-            ? RBSPData_GetRank(player)
-            : RBS_PDATA_RANK_UNAVAILABLE;
-
-        if (members[playerCount])
-        {
-            memberCount++;
-        }
-        else
-        {
-            nonMemberCount++;
-        }
-
-        playerCount++;
-    }
-
-    for (int first = 0; first < playerCount - 1; first++)
-    {
-        for (int second = first + 1; second < playerCount; second++)
-        {
-            if (!RosterPlayerComesBefore(
-                    players[second],
-                    members[second],
-                    ranks[second],
-                    players[first],
-                    members[first],
-                    ranks[first]))
-            {
-                continue;
-            }
-
-            int playerSwap = players[first];
-            players[first] = players[second];
-            players[second] = playerSwap;
-
-            bool memberSwap = members[first];
-            members[first] = members[second];
-            members[second] = memberSwap;
-
-            int rankSwap = ranks[first];
-            ranks[first] = ranks[second];
-            ranks[second] = rankSwap;
-        }
-    }
-
-    char separator[MAX_ANNOUNCEMENT_MESSAGE];
-    BuildDashSeparator(
-        PLAYER_LIST_SEPARATOR_LENGTH,
-        separator,
-        sizeof(separator));
-
-    for (int recipient = 1; recipient <= MaxClients; recipient++)
-    {
-        if (!IsHumanClient(recipient))
-        {
-            continue;
-        }
-
-        AnnouncementLanguage language = GetAnnouncementLanguage(recipient);
-
-        if (memberCount > 0)
-        {
-            CPrintToChat(
-                recipient,
-                "%s",
-                g_sSaferoomRosterThanks[language]);
-        }
-
-        CPrintToChat(recipient, "\x05%s\x01", separator);
-
-        int firstNonMember = 0;
-        int listedNonMembers = 0;
-        char nonMemberLine[1024];
-        FormatEx(
-            nonMemberLine,
-            sizeof(nonMemberLine),
-            "\x01%s ",
-            g_sSaferoomRosterNonMembersLabel[language]);
-
-        for (int index = 0; index < playerCount; index++)
-        {
-            int player = players[index];
-
-            if (members[index])
-            {
-                int points = RBSPData_GetPoints(player);
-
-                if (ranks[index] != RBS_PDATA_RANK_UNAVAILABLE)
-                {
-                    CPrintToChatEx(
-                        recipient,
-                        player,
-                        "\x04#%d\x01 {teamcolor}%N {default}(\x05%dpts\x01)",
-                        ranks[index],
-                        player,
-                        points);
-                }
-                else
-                {
-                    CPrintToChatEx(
-                        recipient,
-                        player,
-                        "{teamcolor}%N {default}(\x05%dpts\x01)",
-                        player,
-                        points);
-                }
-
-                continue;
-            }
-
-            if (firstNonMember == 0)
-            {
-                firstNonMember = player;
-            }
-
-            char safeName[MAX_NAME_LENGTH];
-            GetSafeRosterName(player, safeName, sizeof(safeName));
-
-            char namePart[MAX_NAME_LENGTH + 32];
-            FormatEx(
-                namePart,
-                sizeof(namePart),
-                "%s{teamcolor}%s{default}",
-                listedNonMembers > 0 ? " " : "",
-                safeName);
-            StrCat(nonMemberLine, sizeof(nonMemberLine), namePart);
-            listedNonMembers++;
-        }
-
-        if (firstNonMember > 0)
-        {
-            CPrintToChatEx(recipient, firstNonMember, "%s", nonMemberLine);
-        }
-
-        CPrintToChat(recipient, "\x05%s\x01", separator);
-
-        if (nonMemberCount > 0)
-        {
-            CPrintToChat(
-                recipient,
-                "%s",
-                g_sSaferoomRosterBenefits[language]);
-        }
-    }
-
-    WriteAuditLog(
-        "SAFEROOM_ROSTER",
-        "Broadcast membership roster: players=%d members=%d non_members=%d.",
-        playerCount,
-        memberCount,
-        nonMemberCount);
-}
-
-bool IsClientInsideSafeArea(int client)
-{
-    if (!HasEntProp(client, Prop_Send, "m_isInCheckpoint"))
-    {
-        return false;
-    }
-
-    return GetEntProp(client, Prop_Send, "m_isInCheckpoint") != 0;
-}
-
-bool DidClientStartMoving(int buttons, float vel[3])
-{
-    if ((buttons & (
-        IN_FORWARD
-        | IN_BACK
-        | IN_MOVELEFT
-        | IN_MOVERIGHT
-        | IN_JUMP
-        | IN_DUCK
-        | IN_ATTACK
-        | IN_ATTACK2
-    )) != 0)
-    {
-        return true;
-    }
-
-    return vel[0] != 0.0 || vel[1] != 0.0;
-}
-
-void GetSafeRosterName(int client, char[] buffer, int maxlen)
-{
-    GetClientName(client, buffer, maxlen);
-
-    int writeAt = 0;
-    for (int readAt = 0; buffer[readAt] != '\0'; readAt++)
-    {
-        int character = buffer[readAt];
-        if (character >= 1 && character <= 16)
-        {
-            continue;
-        }
-
-        buffer[writeAt++] = buffer[readAt];
-    }
-    buffer[writeAt] = '\0';
-
-    ReplaceString(buffer, maxlen, "{", "(");
-    ReplaceString(buffer, maxlen, "}", ")");
-    ReplaceString(buffer, maxlen, "\r", " ");
-    ReplaceString(buffer, maxlen, "\n", " ");
-}
-
-void UpdateScoreboardRosterHold(int client, bool holdingScoreboard, bool wasHoldingScoreboard)
-{
-    if (!IsHumanClient(client))
-    {
-        return;
-    }
-
-    if (!holdingScoreboard)
-    {
-        g_fScoreboardHeldAt[client] = -1.0;
-        g_bScoreboardRosterShownForHold[client] = false;
-        return;
-    }
-
-    float now = GetGameTime();
-    if (!wasHoldingScoreboard)
-    {
-        g_fScoreboardHeldAt[client] = now;
-        g_bScoreboardRosterShownForHold[client] = false;
-        return;
-    }
-
-    if (g_bScoreboardRosterShownForHold[client]
-        || g_fScoreboardHeldAt[client] < 0.0
-        || now - g_fScoreboardHeldAt[client] < PLAYER_LIST_SCOREBOARD_HOLD_TIME)
-    {
-        return;
-    }
-
-    g_bScoreboardRosterShownForHold[client] = true;
-    PlayChatMessageSoundToClient(client);
-    ShowPlayersInGame(client);
-}
 
 bool CanAnnounce(int actor, AnnouncementId announcement, float cooldown = DEFAULT_ANNOUNCE_COOLDOWN)
 {
@@ -1848,6 +1341,23 @@ void PlayChatMessageSoundToClient(int client)
     {
         return;
     }
+
+    // Keep the original valid L4D2 sound and also play the custom notification.
+    EmitSoundToClient(
+        client,
+        SOUND_CHAT_MESSAGE,
+        SOUND_FROM_PLAYER,
+        SNDCHAN_STATIC,
+        SNDLEVEL_NORMAL,
+        SND_NOFLAGS,
+        SNDVOL_NORMAL,
+        SNDPITCH_NORMAL,
+        -1,
+        NULL_VECTOR,
+        NULL_VECTOR,
+        true,
+        0.0
+    );
 
     ClientCommand(
         client,
@@ -2918,16 +2428,9 @@ public Action OnPlayerRunCmd(
         g_fLastUseCommandAt[client] = GetGameTime();
     }
 
-    TryBroadcastSaferoomRoster(client, buttons, vel);
-
-    bool holdingScoreboard = IsHumanClient(client)
-        && (buttons & IN_SCORE) != 0;
-    bool wasHoldingScoreboard = IsHumanClient(client)
-        && (g_iLastButtons[client] & IN_SCORE) != 0;
     bool pressedAttack = (buttons & IN_ATTACK) != 0
         && (g_iLastButtons[client] & IN_ATTACK) == 0;
 
-    UpdateScoreboardRosterHold(client, holdingScoreboard, wasHoldingScoreboard);
     g_iLastButtons[client] = buttons;
 
     if (!IsActiveHumanSurvivor(client) || !pressedAttack)
@@ -3076,6 +2579,180 @@ public void Event_ReviveSuccess(Event event, const char[] name, bool dontBroadca
         ledgeHang ? Announce_SurvivorSaved : Announce_SurvivorRevived,
         reviver,
         subject);
+}
+
+// A native is the callable entry point owned by Announce; a forward would
+// instead notify listeners from the plugin that owns/fires the forward.
+public any Native_AnnounceItemGive(Handle plugin, int numParams)
+{
+    if (numParams != 3 || g_mCampaignActionCounts == null
+        || g_mExternalItemGiveCooldowns == null)
+    {
+        return false;
+    }
+
+    char giverName[MAX_NAME_LENGTH];
+    char receiverName[MAX_NAME_LENGTH];
+    char itemClassname[MAX_TRANSLATION_LENGTH];
+    int length;
+
+    GetNativeStringLength(1, length);
+    if (length <= 0 || length >= sizeof(giverName))
+    {
+        return false;
+    }
+    GetNativeStringLength(2, length);
+    if (length <= 0 || length >= sizeof(receiverName))
+    {
+        return false;
+    }
+    GetNativeStringLength(3, length);
+    if (length <= 0 || length >= sizeof(itemClassname))
+    {
+        return false;
+    }
+
+    GetNativeString(1, giverName, sizeof(giverName));
+    GetNativeString(2, receiverName, sizeof(receiverName));
+    GetNativeString(3, itemClassname, sizeof(itemClassname));
+    return BroadcastExternalItemGive(giverName, receiverName, itemClassname);
+}
+
+int FindUniqueItemGiveSurvivor(const char[] name)
+{
+    int match = 0;
+    char clientName[MAX_NAME_LENGTH];
+
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!IsSurvivorClient(client))
+        {
+            continue;
+        }
+
+        GetClientName(client, clientName, sizeof(clientName));
+        if (StrEqual(name, clientName))
+        {
+            // A name is not a unique identity. Never select an arbitrary
+            // client if two survivors use the same display name.
+            if (match != 0)
+            {
+                return 0;
+            }
+            match = client;
+        }
+    }
+
+    return match;
+}
+
+bool IsValidGivenItemClassname(const char[] itemClassname)
+{
+    // Accept raw entity classnames without a fixed item list. Reject chat
+    // control codes, formatting tags and other non-classname characters.
+    if (itemClassname[0] == '\0')
+    {
+        return false;
+    }
+
+    for (int i = 0; itemClassname[i] != '\0'; i++)
+    {
+        int c = itemClassname[i];
+        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z')
+            && !(c >= '0' && c <= '9') && c != '_')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool BroadcastExternalItemGive(char[] giverName, char[] receiverName, const char[] itemClassname)
+{
+    if (!IsValidGivenItemClassname(itemClassname))
+    {
+        return false;
+    }
+
+    int giver = FindUniqueItemGiveSurvivor(giverName);
+    StripChatControlCodes(giverName);
+    StripChatControlCodes(receiverName);
+    TrimString(giverName);
+    TrimString(receiverName);
+    if (giverName[0] == '\0' || receiverName[0] == '\0')
+    {
+        return false;
+    }
+
+    char identity[MAX_NAME_LENGTH + 64];
+    if (giver != 0)
+    {
+        GetCampaignCounterIdentity(giver, identity, sizeof(identity));
+    }
+    else
+    {
+        FormatEx(identity, sizeof(identity), "name:%s", giverName);
+    }
+
+    // Preserve the existing audit convention: log the action even when
+    // its public announcement is suppressed by the chat cooldown.
+    WriteAuditLog("ITEM_GIVE", "%s gave %s to %s.",
+        giverName, itemClassname, receiverName);
+
+    char key[256];
+    FormatEx(key, sizeof(key), "external_item_give|%s|%s", identity, itemClassname);
+
+    float now = GetGameTime();
+    int previous;
+    if (g_mExternalItemGiveCooldowns.GetValue(key, previous)
+        && now - view_as<float>(previous) < DEFAULT_ANNOUNCE_COOLDOWN)
+    {
+        return false;
+    }
+    g_mExternalItemGiveCooldowns.SetValue(key, view_as<int>(now));
+
+    int campaignCount = 0;
+    g_mCampaignActionCounts.GetValue(key, campaignCount);
+    campaignCount++;
+    g_mCampaignActionCounts.SetValue(key, campaignCount);
+
+    // The full native names can exceed the original message length when
+    // combined with the raw item classname. Use a larger local buffer.
+    char message[256];
+    char body[256];
+    FormatEx(body, sizeof(body), g_sGivenItemMessage[Language_English],
+        itemClassname, receiverName);
+    FormatEx(message, sizeof(message), "%s %s \x04%dx\x01", giverName, body, campaignCount);
+    StripChatControlCodes(message);
+    WriteAuditLog("ANNOUNCEMENT", "%s", message);
+
+    bool broadcast = false;
+    for (int recipient = 1; recipient <= MaxClients; recipient++)
+    {
+        if (!IsHumanClient(recipient))
+        {
+            continue;
+        }
+
+        AnnouncementLanguage language = GetAnnouncementLanguage(recipient);
+        FormatEx(body, sizeof(body), g_sGivenItemMessage[language],
+            itemClassname, receiverName);
+
+        if (giver != 0)
+        {
+            CPrintToChatEx(recipient, giver, "{teamcolor}%N {default}%s \x04%dx\x01",
+                giver, body, campaignCount);
+        }
+        else
+        {
+            // No unique live client for team-color attribution.
+            PrintToChat(recipient, "\x01\x05%s\x01 %s \x04%dx\x01",
+                giverName, body, campaignCount);
+        }
+        broadcast = true;
+    }
+
+    return broadcast;
 }
 
 public void Event_AwardEarned(Event event, const char[] name, bool dontBroadcast)
@@ -3870,23 +3547,8 @@ bool HasProgressionKeyword(const char[] text)
     return false;
 }
 
-public void Event_PlayerLeftStartArea(Event event, const char[] name, bool dontBroadcast)
-{
-    if (!g_bSaferoomRosterBroadcast)
-    {
-        g_bSaferoomExitSignaled = true;
-    }
-}
-
 public void Event_DoorOpen(Event event, const char[] name, bool dontBroadcast)
 {
-    if (!g_bSaferoomRosterBroadcast
-        && event.GetBool("checkpoint")
-        && event.GetBool("closed"))
-    {
-        g_bSaferoomExitSignaled = true;
-    }
-
     TrackSaferoomDoorAction(event, DoorAction_Open);
 }
 

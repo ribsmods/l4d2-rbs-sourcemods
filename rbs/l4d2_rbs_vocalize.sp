@@ -1,3 +1,8 @@
+// RBS VOCALIZE v1.0.91
+// CHANGELOG:
+// 1.0.91 - Migrate target HP hints from RBS TAB. Private owner-only HP updates
+//          while an infected/Witch/Tank mark is active; one-shot survivor HP
+//          on manual vocalize. No black-and-white hint or survivor target pin.
 #pragma semicolon 1
 #pragma newdecls required
 
@@ -7,7 +12,8 @@
 #include <multicolors>
 #include <sceneprocessor>
 
-#define PLUGIN_VERSION "1.0.78"
+#define PLUGIN_VERSION "1.0.91"
+#define ZOMBIECLASS_TANK 8
 #define MAX_TRACKED_ENTITIES 2049
 
 enum MoreVocalizeLanguage
@@ -139,20 +145,33 @@ float g_fTraceDistance = 3000.0;
 float g_fTraceHull = 8.0;
 float g_fSmartLookProximityRadius = 64.0;
 float g_fMarkDuration = 30.0;
+float g_fHealthHintInterval = 0.5;
 float g_fEmptyDuration = 10.0;
 int g_iGlowRange = 99999;
 int g_iGlowType = 3;
 char g_sMarkerColor[32] = "25 255 0";
-char g_sSpriteModel[PLATFORM_MAX_PATH] = "vgui/icon_download.vmt";
-float g_fSpriteHeight = 24.0;
-// Incapacitated Survivors use a much higher marker so the sprite stays above
-// common-infected sightlines instead of covering nearby combat.
-float g_fIncapacitatedSpriteHeight = 96.0;
-float g_fSpriteMinScale = 0.1;
-float g_fSpriteMaxScale = 5.0;
+char g_sSpriteModel[PLATFORM_MAX_PATH] = "vgui/rbs/rbs-pin.vmt";
+char g_sSpriteMaterialDownload[PLATFORM_MAX_PATH] = "materials/vgui/rbs/rbs-pin.vmt";
+char g_sSpriteTextureDownload[PLATFORM_MAX_PATH] = "materials/vgui/rbs/rbs-pin.vtf";
+float g_fSpriteHeight = 7.0;
+// World-space pin sizing. Nearby markers keep the same small size, while
+// distant markers grow roughly in proportion to viewing distance so they stay
+// readable on screen, matching the behavior of the old icon_download sprite.
+float g_fSpriteMinScale = 8.0;
+float g_fSpriteMaxScale = 160.0;
 float g_fSpriteScaleDistance = 5000.0;
 float g_fSpriteScaleUpdateInterval = 1.0;
-float g_fIncapacitatedSpriteScale = 1.0;
+// Use env_sprite world-space scaling for this 512x512 material. L4D2 networks
+// m_flSpriteScale with only 8 bits over 0..64, so tiny fractional values get
+// quantized upward and cannot make a large VTF truly small. With
+// m_bWorldSpaceScale enabled, these scale values are direct world-unit sizes.
+float g_fSpriteTextureScale = 1.0;
+// The VTF has 4 animation frames. L4D2 env_sprite does not reliably advance
+// custom VTF frames on every branch/server setup, so this plugin drives
+// m_flFrame itself with one lightweight global timer.
+float g_fSpriteFramerate = 8.0;
+int g_iSpriteFrameCount = 4;
+int g_iSpriteAnimationFrame = 0;
 int g_iSpriteAlpha = 255;
 char g_sMarkerLightColor[32] = "95 75 50";
 int g_iMarkerLightBrightness = 1;
@@ -214,14 +233,20 @@ int g_iGlowBlinkGeneration[MAX_TRACKED_ENTITIES];
 int g_iPrivateSpriteRecipient[MAX_TRACKED_ENTITIES];
 int g_iPrivateSpriteEntRef[MAX_TRACKED_ENTITIES];
 bool g_bPrivateSpriteDistanceScaled[MAX_TRACKED_ENTITIES];
+// Every RBS pin sprite. All active marker types create private per-recipient
+// sprites and participate in the once-per-second distance scaling system.
+// Used by the manual VTF frame animator below.
+bool g_bManagedPinSprite[MAX_TRACKED_ENTITIES];
 
 int g_iClientMarkerSpriteRef[MAXPLAYERS + 1][MAXPLAYERS + 1];
 int g_iClientMarkerLightRef[MAXPLAYERS + 1];
 int g_iClientMarkerGlowRef[MAXPLAYERS + 1];
 int g_iClientMarkerGeneration[MAXPLAYERS + 1];
-bool g_bIncapacitatedMarkerActive[MAXPLAYERS + 1];
-int g_iIncapacitatedMarkerSpriteRef[MAXPLAYERS + 1];
-int g_iIncapacitatedMarkerGlowRef[MAXPLAYERS + 1];
+// Independent of glow acquisition: a Witch or other NPC can have a sprite
+// marker even when its entity does not expose the glow sendprops.
+int g_iHealthMarkerTargetRef[MAXPLAYERS + 1]; // 0 = no active HP mark.
+bool g_bHealthTargetDead[MAXPLAYERS + 1];
+ConVar g_cvPainPillsDecayRate = null;
 
 int g_iSmartLookGuideGeneration[MAXPLAYERS + 1];
 int g_iSmartLookGuideOwnerUserId[MAXPLAYERS + 1];
@@ -266,9 +291,12 @@ public void OnPluginStart()
     );
 
     AddCommandListener(Command_Vocalize, "vocalize");
+    g_cvPainPillsDecayRate = FindConVar("pain_pills_decay_rate");
+    HookEvent("tank_killed", Event_HealthTankKilled, EventHookMode_Post);
+    HookEvent("round_end", Event_HealthRoundEnd, EventHookMode_Post);
+    HookEvent("round_start", Event_HealthRoundStart, EventHookMode_Post);
+    CreateTimer(g_fHealthHintInterval, Timer_RefreshMarkerHealth, _, TIMER_REPEAT);
 
-    HookEvent("round_start", Event_RoundReset, EventHookMode_PostNoCopy);
-    HookEvent("round_end", Event_RoundReset, EventHookMode_PostNoCopy);
     HookEvent("player_death", Event_PlayerDeath, EventHookMode_Post);
     HookEvent("player_spawn", Event_PlayerReset, EventHookMode_Post);
     HookEvent("player_team", Event_PlayerReset, EventHookMode_Post);
@@ -288,13 +316,6 @@ public void OnPluginStart()
     HookEntityOutput("momentary_rot_button", "OnFullyOpen", Output_ProgressionActivated);
     HookEntityOutput("point_prop_use_target", "OnUseFinished", Output_ProgressionActivated);
 
-    HookEvent("player_incapacitated_start", Event_PlayerIncapacitatedStart, EventHookMode_Post);
-    HookEvent("player_incapacitated", Event_PlayerIncapacitated, EventHookMode_Post);
-    HookEvent("revive_success", Event_ReviveSuccess, EventHookMode_Post);
-
-    HookEvent("player_bot_replace", Event_PlayerBotReplace, EventHookMode_Post);
-    HookEvent("bot_player_replace", Event_BotPlayerReplace, EventHookMode_Post);
-
     CreateTimer(
         g_fSpriteScaleUpdateInterval,
         Timer_UpdatePrivateSpriteScales,
@@ -302,13 +323,12 @@ public void OnPluginStart()
         TIMER_REPEAT
     );
 
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (IsClientInGame(client))
-        {
-            RequestFrame(Frame_DetectExistingIncapacitation, GetClientUserId(client));
-        }
-    }
+    CreateTimer(
+        1.0 / g_fSpriteFramerate,
+        Timer_AnimateManagedPinSprites,
+        _,
+        TIMER_REPEAT
+    );
 }
 
 public Action OnPlayerRunCmd(
@@ -363,7 +383,6 @@ public void OnPluginEnd()
     {
         StopBotPositionGuide(client, true);
         ClearClientMarker(client);
-        ClearIncapacitatedMarker(client);
     }
 }
 
@@ -371,6 +390,11 @@ public void OnMapStart()
 {
     ResetMarkerTracking();
     ResetAllPlayerChatCooldowns();
+
+    // Register the custom pin files in the Source downloadables string table.
+    // Clients can then fetch them from FastDL using the same relative paths.
+    AddFileToDownloadsTable(g_sSpriteMaterialDownload);
+    AddFileToDownloadsTable(g_sSpriteTextureDownload);
 
     if (g_sSpriteModel[0] != '\0' && !IsModelPrecached(g_sSpriteModel))
     {
@@ -395,7 +419,7 @@ public void OnClientDisconnect(int client)
 
     ClearClientMarkersForTarget(client);
     ClearClientMarker(client);
-    ClearIncapacitatedMarker(client);
+    g_bHealthTargetDead[client] = false;
     RemovePrivateSpritesForRecipient(client);
     ClearPlayerChatCooldown(client);
 }
@@ -803,17 +827,10 @@ public void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast
         return;
     }
 
+    g_bHealthTargetDead[victim] = true;
+    FinishHealthMarkersForTarget(victim, IsHealthTank(victim));
     ClearClientMarkersForTarget(victim);
     ClearClientMarker(victim);
-    ClearIncapacitatedMarker(victim);
-}
-
-public void Event_RoundReset(Event event, const char[] name, bool dontBroadcast)
-{
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        ClearIncapacitatedMarker(client);
-    }
 }
 
 public void Event_PlayerReset(Event event, const char[] name, bool dontBroadcast)
@@ -824,59 +841,9 @@ public void Event_PlayerReset(Event event, const char[] name, bool dontBroadcast
         return;
     }
 
+    g_bHealthTargetDead[client] = false;
     ClearClientMarkersForTarget(client);
     ClearClientMarker(client);
-
-    bool keepTransferredIncapacitation = StrEqual(name, "player_team", false)
-        && event.GetInt("team") == 2
-        && g_bIncapacitatedMarkerActive[client];
-
-    if (!keepTransferredIncapacitation)
-    {
-        ClearIncapacitatedMarker(client);
-    }
-
-    RequestFrame(Frame_DetectExistingIncapacitation, GetClientUserId(client));
-}
-
-public void Event_PlayerIncapacitatedStart(Event event, const char[] name, bool dontBroadcast)
-{
-    int client = GetClientOfUserId(event.GetInt("userid"));
-    if (client > 0)
-    {
-        RequestFrame(Frame_DetectExistingIncapacitation, GetClientUserId(client));
-    }
-}
-
-public void Event_PlayerIncapacitated(Event event, const char[] name, bool dontBroadcast)
-{
-    int client = GetClientOfUserId(event.GetInt("userid"));
-    ActivateIncapacitatedMarker(client);
-}
-
-public void Event_ReviveSuccess(Event event, const char[] name, bool dontBroadcast)
-{
-    int subject = GetClientOfUserId(event.GetInt("subject"));
-    ClearIncapacitatedMarker(subject);
-}
-
-public void L4D2_OnRevived(int client)
-{
-    ClearIncapacitatedMarker(client);
-}
-
-public void Event_PlayerBotReplace(Event event, const char[] name, bool dontBroadcast)
-{
-    int player = GetClientOfUserId(event.GetInt("player"));
-    int bot = GetClientOfUserId(event.GetInt("bot"));
-    TransferIncapacitatedMarker(player, bot);
-}
-
-public void Event_BotPlayerReplace(Event event, const char[] name, bool dontBroadcast)
-{
-    int player = GetClientOfUserId(event.GetInt("player"));
-    int bot = GetClientOfUserId(event.GetInt("bot"));
-    TransferIncapacitatedMarker(bot, player);
 }
 
 // Called directly by l4d2_rbs_spray after a real player spray is accepted.
@@ -899,12 +866,10 @@ void ResetMarkerTracking()
         g_iClientMarkerLightRef[client] = INVALID_ENT_REFERENCE;
         g_iClientMarkerGlowRef[client] = INVALID_ENT_REFERENCE;
         g_iClientMarkerGeneration[client] = 0;
+        g_iHealthMarkerTargetRef[client] = 0;
+        g_bHealthTargetDead[client] = false;
         g_bSmartLookForceUseActive[client] = false;
         g_fSmartLookLastUseCommandAt[client] = 0.0;
-
-        g_bIncapacitatedMarkerActive[client] = false;
-        g_iIncapacitatedMarkerSpriteRef[client] = INVALID_ENT_REFERENCE;
-        g_iIncapacitatedMarkerGlowRef[client] = INVALID_ENT_REFERENCE;
     }
 
     for (int entity = 0; entity < MAX_TRACKED_ENTITIES; entity++)
@@ -918,120 +883,8 @@ void ResetMarkerTracking()
         g_iPrivateSpriteRecipient[entity] = 0;
         g_iPrivateSpriteEntRef[entity] = INVALID_ENT_REFERENCE;
         g_bPrivateSpriteDistanceScaled[entity] = false;
+        g_bManagedPinSprite[entity] = false;
     }
-}
-
-public void Frame_DetectExistingIncapacitation(any userId)
-{
-    int client = GetClientOfUserId(userId);
-    if (client <= 0 || client > MaxClients || !IsClientInGame(client))
-    {
-        return;
-    }
-
-    if (g_bIncapacitatedMarkerActive[client] || IsIncapacitatedSurvivor(client))
-    {
-        ActivateIncapacitatedMarker(client);
-    }
-    else
-    {
-        ClearIncapacitatedMarker(client);
-    }
-}
-
-void ActivateIncapacitatedMarker(int client)
-{
-    if (!IsAliveSurvivor(client))
-    {
-        return;
-    }
-
-    g_bIncapacitatedMarkerActive[client] = true;
-
-    int sprite = EntRefToEntIndex(g_iIncapacitatedMarkerSpriteRef[client]);
-    int clientRef = EntIndexToEntRef(client);
-    bool hasSprite = sprite != INVALID_ENT_REFERENCE
-        && sprite > MaxClients
-        && IsValidEntity(sprite);
-    bool hasGlow = clientRef != INVALID_ENT_REFERENCE
-        && client < MAX_TRACKED_ENTITIES
-        && g_bGlowTracked[client]
-        && g_iGlowEntRef[client] == clientRef
-        && g_iIncapacitatedMarkerGlowRef[client] == clientRef;
-
-    if (hasSprite && hasGlow)
-    {
-        return;
-    }
-
-    RemoveIncapacitatedMarkerVisuals(client);
-
-    g_iIncapacitatedMarkerGlowRef[client] = AcquireMarkerGlow(client, false);
-    g_iIncapacitatedMarkerSpriteRef[client] =
-        CreateFixedScaleEntityArrowAtHeight(
-            client,
-            g_fIncapacitatedSpriteScale,
-            g_fIncapacitatedSpriteHeight
-        );
-}
-
-void TransferIncapacitatedMarker(int oldClient, int newClient)
-{
-    bool shouldTransfer = oldClient > 0
-        && oldClient <= MaxClients
-        && (g_bIncapacitatedMarkerActive[oldClient]
-            || IsIncapacitatedSurvivor(oldClient));
-
-    ClearIncapacitatedMarker(oldClient);
-    ClearIncapacitatedMarker(newClient);
-
-    if (newClient <= 0 || newClient > MaxClients || !IsClientInGame(newClient))
-    {
-        return;
-    }
-
-    if (shouldTransfer)
-    {
-        g_bIncapacitatedMarkerActive[newClient] = true;
-    }
-
-    RequestFrame(Frame_DetectExistingIncapacitation, GetClientUserId(newClient));
-}
-
-void ClearIncapacitatedMarker(int client)
-{
-    if (client <= 0 || client > MaxClients)
-    {
-        return;
-    }
-
-    g_bIncapacitatedMarkerActive[client] = false;
-    RemoveIncapacitatedMarkerVisuals(client);
-}
-
-void RemoveIncapacitatedMarkerVisuals(int client)
-{
-    RemoveMarkerEntityByRef(g_iIncapacitatedMarkerSpriteRef[client]);
-    ReleaseClientGlow(g_iIncapacitatedMarkerGlowRef[client]);
-
-    g_iIncapacitatedMarkerSpriteRef[client] = INVALID_ENT_REFERENCE;
-    g_iIncapacitatedMarkerGlowRef[client] = INVALID_ENT_REFERENCE;
-}
-
-bool IsIncapacitatedSurvivor(int client)
-{
-    return IsAliveSurvivor(client)
-        && HasSendProp(client, "m_isIncapacitated")
-        && GetEntProp(client, Prop_Send, "m_isIncapacitated", 1) != 0;
-}
-
-bool IsAliveSurvivor(int client)
-{
-    return client > 0
-        && client <= MaxClients
-        && IsClientInGame(client)
-        && IsPlayerAlive(client)
-        && GetClientTeam(client) == 2;
 }
 
 void TriggerSpraySmartLook(int client)
@@ -1101,6 +954,10 @@ public Action Command_Vocalize(int client, const char[] command, int argc)
 
     // Any new manual vocalize replaces this player's previous marker.
     ClearClientMarker(client);
+
+    // Any accepted manual vocalize aimed at a survivor gives one private HP
+    // hint, independent of the shared chat cooldown or phrase recognition.
+    ShowSurvivorHealthHint(client, FindVisiblePlayerTarget(client));
 
     VocalPhrase phrase = GetVocalPhrase(args);
     if (phrase != PHRASE_NONE)
@@ -1318,11 +1175,7 @@ void HandleLocalizedPhrase(int vocalizer, VocalPhrase phrase)
     if (phrase == PHRASE_HERE)
     {
         ApplyTemporaryGlow(vocalizer, vocalizer, false);
-        CreateFixedScaleClientMarkerSprites(
-            vocalizer,
-            vocalizer,
-            g_fSpriteMaxScale
-        );
+        CreateDistanceScaledEntityMarkerSprites(vocalizer, vocalizer);
         g_iClientMarkerLightRef[vocalizer] =
             CreateMarkerLightForMarker(
                 GetFirstValidClientMarkerSpriteRef(vocalizer),
@@ -1381,8 +1234,16 @@ void HandleManualSmartLook(int vocalizer, bool waitForCallerVocalize)
     int target = FindVisibleMarkableTarget(
         vocalizer,
         directEntity,
-        hitPosition
+        hitPosition,
+        waitForCallerVocalize
     );
+
+    // Exact ray/aim/hull survivor targets receive HP instead of a pin. The
+    // spray entry point keeps its original survivor behavior.
+    if (waitForCallerVocalize && ShowSurvivorHealthHint(vocalizer, target))
+    {
+        return;
+    }
 
     char directClass[64];
     char directName[128];
@@ -1445,6 +1306,11 @@ void HandleManualSmartLook(int vocalizer, bool waitForCallerVocalize)
                     g_iClientMarkerGlowRef[vocalizer]
                 );
             StartClientMarkerTimer(vocalizer, duration);
+            if (isSpecialInfected)
+            {
+                g_iHealthMarkerTargetRef[vocalizer] = EntIndexToEntRef(target);
+                RefreshMarkerHealth(vocalizer);
+            }
 
             StartSmartLookBotGuideToEntity(
                 vocalizer,
@@ -1480,6 +1346,206 @@ void HandleManualSmartLook(int vocalizer, bool waitForCallerVocalize)
         float guidePosition[3];
         GetWorldMarkerPosition(hitPosition, hitNormal, guidePosition);
         StartSmartLookBotGuideToWorldPoint(vocalizer, guidePosition, waitForCallerVocalize);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Target health hints (private to the player who vocalized/owns the mark).
+// -----------------------------------------------------------------------------
+bool IsHealthSurvivor(int client)
+{
+    return client > 0 && client <= MaxClients && IsClientInGame(client)
+        && !g_bHealthTargetDead[client] && IsPlayerAlive(client)
+        && GetClientTeam(client) == 2
+        && (!HasSendProp(client, "m_lifeState")
+            || GetEntProp(client, Prop_Send, "m_lifeState") == 0);
+}
+
+bool ShowSurvivorHealthHint(int viewer, int target)
+{
+    if (!IsRealInGameClient(viewer) || !IsHealthSurvivor(target)
+        || target == viewer || target == GetObservedPlayer(viewer))
+    {
+        return false;
+    }
+
+    PrintHintText(viewer, "%N %dhp", target,
+        GetClientHealth(target) + GetSurvivorTemporaryHealth(target));
+    return true;
+}
+
+bool IsHealthTank(int client)
+{
+    return client > 0 && client <= MaxClients && IsClientInGame(client)
+        && GetClientTeam(client) == 3 && HasSendProp(client, "m_zombieClass")
+        && GetEntProp(client, Prop_Send, "m_zombieClass") == ZOMBIECLASS_TANK;
+}
+
+bool IsDyingTank(int client)
+{
+    if (client < 1
+        || client > MaxClients
+        || !IsClientInGame(client)
+        || GetClientTeam(client) != 3)
+    {
+        return false;
+    }
+
+    if (!HasEntProp(client, Prop_Send, "m_zombieClass")
+        || GetEntProp(client, Prop_Send, "m_zombieClass") != ZOMBIECLASS_TANK)
+    {
+        return false;
+    }
+
+    return HasEntProp(client, Prop_Send, "m_isIncapacitated")
+        && GetEntProp(client, Prop_Send, "m_isIncapacitated") != 0;
+}
+
+int GetSurvivorTemporaryHealth(int client)
+{
+    if (!HasEntProp(client, Prop_Send, "m_healthBuffer")
+        || !HasEntProp(client, Prop_Send, "m_healthBufferTime"))
+    {
+        return 0;
+    }
+
+    // Incapacitated survivors do not use the normal pills/adrenaline buffer
+    // as their visible health value.
+    if (HasEntProp(client, Prop_Send, "m_isIncapacitated")
+        && GetEntProp(client, Prop_Send, "m_isIncapacitated") != 0)
+    {
+        return 0;
+    }
+
+    float decayRate = 0.27;
+
+    if (g_cvPainPillsDecayRate != null)
+    {
+        decayRate = g_cvPainPillsDecayRate.FloatValue;
+    }
+
+    float buffer = GetEntPropFloat(client, Prop_Send, "m_healthBuffer");
+    float bufferTime = GetEntPropFloat(client, Prop_Send, "m_healthBufferTime");
+
+    float temporaryHealth =
+        buffer - ((GetGameTime() - bufferTime) * decayRate);
+
+    /*
+     * This matches the common L4D2 HUD/competitive-plugin convention:
+     * ceil the live buffer and subtract one to avoid displaying the extra
+     * permanent 1 HP as an additional temporary point after a revive.
+     */
+    int health = RoundToCeil(temporaryHealth) - 1;
+
+    return health > 0 ? health : 0;
+}
+
+void FinishHealthMarkersForTarget(int target, bool tankDeath)
+{
+    if (target <= 0 || target > MaxClients || !IsClientInGame(target))
+    {
+        return;
+    }
+    int targetRef = EntIndexToEntRef(target);
+    for (int owner = 1; owner <= MaxClients; owner++)
+    {
+        if (g_iHealthMarkerTargetRef[owner] != targetRef)
+        {
+            continue;
+        }
+        if (tankDeath && IsRealInGameClient(owner))
+        {
+            PrintHintText(owner, "%N x.x", target);
+        }
+        ClearClientMarker(owner);
+    }
+}
+
+public void Event_HealthTankKilled(Event event, const char[] name, bool dontBroadcast)
+{
+    int tank = GetClientOfUserId(event.GetInt("userid"));
+    if (tank > 0 && tank <= MaxClients)
+    {
+        g_bHealthTargetDead[tank] = true;
+        FinishHealthMarkersForTarget(tank, true);
+    }
+}
+
+public void Event_HealthRoundStart(Event event, const char[] name, bool dontBroadcast)
+{
+    ClearHealthMarkers();
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        g_bHealthTargetDead[client] = false;
+    }
+}
+
+public void Event_HealthRoundEnd(Event event, const char[] name, bool dontBroadcast)
+{
+    ClearHealthMarkers();
+}
+
+public void OnMapEnd()
+{
+    ClearHealthMarkers();
+}
+
+void ClearHealthMarkers()
+{
+    for (int owner = 1; owner <= MaxClients; owner++)
+    {
+        if (g_iHealthMarkerTargetRef[owner] != 0)
+        {
+            ClearClientMarker(owner);
+        }
+    }
+}
+
+public Action Timer_RefreshMarkerHealth(Handle timer)
+{
+    for (int owner = 1; owner <= MaxClients; owner++)
+    {
+        if (g_iHealthMarkerTargetRef[owner] != 0)
+        {
+            RefreshMarkerHealth(owner);
+        }
+    }
+    return Plugin_Continue;
+}
+
+void RefreshMarkerHealth(int owner)
+{
+    if (!IsRealInGameClient(owner))
+    {
+        ClearClientMarker(owner);
+        return;
+    }
+
+    int target = EntRefToEntIndex(g_iHealthMarkerTargetRef[owner]);
+    if (IsDyingTank(target))
+    {
+        // A dying Tank can temporarily reset to its original HP. Never show
+        // that value; preserve the old TAB death hint and end the mark.
+        g_bHealthTargetDead[target] = true;
+        FinishHealthMarkersForTarget(target, true);
+        return;
+    }
+
+    char specialName[32];
+    if (!GetSpecialInfectedName(target, specialName, sizeof(specialName)))
+    {
+        ClearClientMarker(owner);
+        return;
+    }
+
+    if (target <= MaxClients)
+    {
+        PrintHintText(owner, "%N %dhp", target, GetClientHealth(target));
+    }
+    else
+    {
+        PrintHintText(owner, "%s %dhp", specialName,
+            GetEntProp(target, Prop_Data, "m_iHealth"));
     }
 }
 
@@ -1763,7 +1829,8 @@ int FindVisiblePlayerTarget(int client)
 int FindVisibleMarkableTarget(
     int client,
     int directEntity,
-    const float lookEndPosition[3]
+    const float lookEndPosition[3],
+    bool includeSurvivors
 )
 {
     int candidates[3];
@@ -1787,6 +1854,12 @@ int FindVisibleMarkableTarget(
         if (IsDuplicateCandidate(candidates, i, entity))
         {
             continue;
+        }
+
+        if (includeSurvivors && IsHealthSurvivor(entity)
+            && (i == 0 || HasClearViewToEntity(client, entity)))
+        {
+            return entity;
         }
 
         char specialName[32];
@@ -2247,7 +2320,10 @@ bool GetSpecialInfectedName(int entity, char[] buffer, int maxLength)
 {
     if (entity > 0 && entity <= MaxClients)
     {
-        if (!IsClientInGame(entity) || !IsPlayerAlive(entity) || GetClientTeam(entity) != 3)
+        if (!IsClientInGame(entity) || !IsPlayerAlive(entity) || GetClientTeam(entity) != 3
+            || g_bHealthTargetDead[entity] || IsDyingTank(entity)
+            || (HasSendProp(entity, "m_lifeState")
+                && GetEntProp(entity, Prop_Send, "m_lifeState") != 0))
         {
             return false;
         }
@@ -2281,7 +2357,11 @@ bool GetSpecialInfectedName(int entity, char[] buffer, int maxLength)
     char classname[64];
     GetEntityClassname(entity, classname, sizeof(classname));
 
-    if (StrEqual(classname, "witch", false) || StrEqual(classname, "witch_bride", false))
+    if ((StrEqual(classname, "witch", false) || StrEqual(classname, "witch_bride", false))
+        && HasEntProp(entity, Prop_Data, "m_iHealth")
+        && GetEntProp(entity, Prop_Data, "m_iHealth") > 0
+        && (!HasEntProp(entity, Prop_Data, "m_lifeState")
+            || GetEntProp(entity, Prop_Data, "m_lifeState") == 0))
     {
         strcopy(buffer, maxLength, "Witch");
         return true;
@@ -3668,40 +3748,6 @@ bool CommandSurvivorBotAttackTarget(int bot, int target)
     return true;
 }
 
-void MakeSurvivorBotsLookAtMarker(const float markerPosition[3])
-{
-    for (int bot = 1; bot <= MaxClients; bot++)
-    {
-        if (!IsClientInGame(bot)
-            || !IsFakeClient(bot)
-            || GetClientTeam(bot) != 2
-            || !IsPlayerAlive(bot))
-        {
-            continue;
-        }
-
-        float eyePosition[3];
-        float direction[3];
-        float lookAngles[3];
-
-        GetClientEyePosition(bot, eyePosition);
-        MakeVectorFromPoints(eyePosition, markerPosition, direction);
-
-        // Do not try to rotate a bot toward its own exact position.
-        if (GetVectorLength(direction) <= 1.0)
-        {
-            continue;
-        }
-
-        GetVectorAngles(direction, lookAngles);
-        lookAngles[2] = 0.0;
-
-        // Generic marker looking is look-only. Attack orders are issued only
-        // after the bot completes the automatic SmartLook interaction.
-        TeleportEntity(bot, NULL_VECTOR, lookAngles, NULL_VECTOR);
-    }
-}
-
 float GetDistanceBasedSpriteScale(int client, const float spritePosition[3])
 {
     if (client <= 0
@@ -3727,8 +3773,17 @@ float GetDistanceBasedSpriteScale(int client, const float spritePosition[3])
         distanceRatio = 1.0;
     }
 
-    return g_fSpriteMinScale
-        + (g_fSpriteMaxScale - g_fSpriteMinScale) * distanceRatio;
+    // With world-space sprite scaling, a constant world size naturally looks
+    // smaller with distance. Grow the marker proportionally to distance so its
+    // apparent on-screen size stays useful, while clamping nearby markers to
+    // the small size that already looks correct.
+    float scale = g_fSpriteMaxScale * distanceRatio;
+    if (scale < g_fSpriteMinScale)
+    {
+        scale = g_fSpriteMinScale;
+    }
+
+    return scale;
 }
 
 bool IsSpriteRecipient(int client)
@@ -3756,33 +3811,7 @@ void CreateDistanceScaledEntityMarkerSprites(int markerOwner, int entity)
 
         float spriteScale = GetDistanceBasedSpriteScale(recipient, position);
         g_iClientMarkerSpriteRef[markerOwner][recipient] =
-            CreateAttachedArrowSprite(entity, position, spriteScale, recipient, true);
-    }
-}
-
-void CreateFixedScaleClientMarkerSprites(
-    int markerOwner,
-    int entity,
-    float spriteScale
-)
-{
-    float position[3];
-    if (!GetEntityArrowPosition(entity, position))
-    {
-        return;
-    }
-
-    MakeSurvivorBotsLookAtMarker(position);
-
-    for (int recipient = 1; recipient <= MaxClients; recipient++)
-    {
-        if (!IsSpriteRecipient(recipient))
-        {
-            continue;
-        }
-
-        g_iClientMarkerSpriteRef[markerOwner][recipient] =
-            CreateAttachedArrowSprite(entity, position, spriteScale, recipient, false);
+            CreateAttachedArrowSprite(entity, position, spriteScale, recipient);
     }
 }
 
@@ -3817,89 +3846,19 @@ bool GetEntityArrowPositionAtHeight(
     return true;
 }
 
-int CreateFixedScaleEntityArrowAtHeight(
-    int entity,
-    float spriteScale,
-    float spriteHeight
-)
+float GetMaterialAdjustedSpriteScale(float scale)
 {
-    float position[3];
-    if (!GetEntityArrowPositionAtHeight(entity, position, spriteHeight))
-    {
-        return INVALID_ENT_REFERENCE;
-    }
-
-    return CreateLegacyAttachedArrowSprite(entity, position, spriteScale);
-}
-
-int CreateLegacyAttachedArrowSprite(
-    int entity,
-    float position[3],
-    float spriteScale
-)
-{
-    int sprite = CreateLegacyArrowSprite(position, spriteScale);
-
-    if (sprite > MaxClients && IsValidEntity(sprite))
-    {
-        SetVariantString("!activator");
-        AcceptEntityInput(sprite, "SetParent", entity, sprite);
-        return EntIndexToEntRef(sprite);
-    }
-
-    return INVALID_ENT_REFERENCE;
-}
-
-int CreateLegacyArrowSprite(float position[3], float scale)
-{
-    char spriteAlpha[8];
-    char spriteScale[16];
-
-    Format(spriteAlpha, sizeof(spriteAlpha), "%d", g_iSpriteAlpha);
-    Format(spriteScale, sizeof(spriteScale), "%.2f", scale);
-
-    if (g_sSpriteModel[0] == '\0')
-    {
-        return -1;
-    }
-
-    if (!IsModelPrecached(g_sSpriteModel))
-    {
-        PrecacheModel(g_sSpriteModel, true);
-    }
-
-    int sprite = CreateEntityByName("env_sprite");
-    if (sprite <= MaxClients || !IsValidEntity(sprite))
-    {
-        return -1;
-    }
-
-    // Copied from the original incap sprite path. Do not register this entity
-    // with the private-recipient or dynamic-scale systems.
-    DispatchKeyValue(sprite, "spawnflags", "1");
-    DispatchKeyValue(sprite, "model", g_sSpriteModel);
-    DispatchKeyValue(sprite, "rendercolor", g_sMarkerColor);
-    DispatchKeyValue(sprite, "renderamt", spriteAlpha);
-    DispatchKeyValue(sprite, "scale", spriteScale);
-    DispatchKeyValue(sprite, "rendermode", "5");
-    DispatchKeyValue(sprite, "fademindist", "-1");
-    DispatchKeyValue(sprite, "fademaxdist", "0");
-    DispatchKeyValueVector(sprite, "origin", position);
-    DispatchSpawn(sprite);
-    AcceptEntityInput(sprite, "ShowSprite");
-
-    return sprite;
+    return scale * g_fSpriteTextureScale;
 }
 
 int CreateAttachedArrowSprite(
     int entity,
     float position[3],
     float spriteScale,
-    int recipient,
-    bool distanceScaled
+    int recipient
 )
 {
-    int sprite = CreateArrowSprite(position, spriteScale, recipient, distanceScaled);
+    int sprite = CreateArrowSprite(position, spriteScale, recipient);
 
     if (sprite > MaxClients && IsValidEntity(sprite))
     {
@@ -3917,7 +3876,7 @@ void GetWorldMarkerPosition(
     float position[3]
 )
 {
-    float offset = 6.0;
+    float offset = 1.0;
 
     position[0] = hitPosition[0] + hitNormal[0] * offset;
     position[1] = hitPosition[1] + hitNormal[1] * offset;
@@ -3933,28 +3892,33 @@ void CreateDistanceScaledWorldMarkerSprites(
     float position[3];
     GetWorldMarkerPosition(hitPosition, hitNormal, position);
 
-    // Empty/world-point SmartLook uses the original shared-sprite behavior:
-    // one sprite for everybody, sized once from the caller's point of view.
-    // It is intentionally NOT recipient-private and NOT dynamically resized.
-    float spriteScale = GetDistanceBasedSpriteScale(markerOwner, position);
-    int sprite = CreateArrowSprite(position, spriteScale, 0, false);
-
-    if (sprite > MaxClients && IsValidEntity(sprite))
+    // World/empty-space pings follow the same per-recipient sizing rules as
+    // item/look and spray markers. Each human recipient gets a private sprite
+    // copy, initially sized from that recipient's own distance to the ping.
+    // Timer_UpdatePrivateSpriteScales recalculates each copy every second as
+    // that recipient moves closer to or farther from the marked point.
+    for (int recipient = 1; recipient <= MaxClients; recipient++)
     {
-        // Store the one shared sprite in the owner's own slot so all existing
-        // marker cleanup/light lookup code continues to work unchanged.
-        g_iClientMarkerSpriteRef[markerOwner][markerOwner] =
-            EntIndexToEntRef(sprite);
+        if (!IsSpriteRecipient(recipient))
+        {
+            continue;
+        }
+
+        float spriteScale = GetDistanceBasedSpriteScale(recipient, position);
+        g_iClientMarkerSpriteRef[markerOwner][recipient] =
+            CreateArrowSprite(position, spriteScale, recipient);
     }
 }
 
-int CreateArrowSprite(float position[3], float scale, int recipient, bool distanceScaled)
+int CreateArrowSprite(float position[3], float scale, int recipient)
 {
     char spriteAlpha[8];
     char spriteScale[16];
+    char spriteFramerate[16];
 
     Format(spriteAlpha, sizeof(spriteAlpha), "%d", g_iSpriteAlpha);
-    Format(spriteScale, sizeof(spriteScale), "%.2f", scale);
+    Format(spriteScale, sizeof(spriteScale), "%.4f", GetMaterialAdjustedSpriteScale(scale));
+    Format(spriteFramerate, sizeof(spriteFramerate), "%.2f", 0.0);
 
     if (g_sSpriteModel[0] == '\0')
     {
@@ -3980,8 +3944,16 @@ int CreateArrowSprite(float position[3], float scale, int recipient, bool distan
     {
         g_iPrivateSpriteRecipient[sprite] = recipient;
         g_iPrivateSpriteEntRef[sprite] = EntIndexToEntRef(sprite);
-        g_bPrivateSpriteDistanceScaled[sprite] = distanceScaled;
+        g_bPrivateSpriteDistanceScaled[sprite] = true;
+        g_bManagedPinSprite[sprite] = true;
         SDKHook(sprite, SDKHook_SetTransmit, Hook_PrivateMarkerSpriteTransmit);
+    }
+
+    // Treat m_flSpriteScale as world-unit size instead of a multiplier of the
+    // 512x512 texture dimensions.
+    if (HasSendProp(sprite, "m_bWorldSpaceScale"))
+    {
+        SetEntProp(sprite, Prop_Send, "m_bWorldSpaceScale", 1);
     }
 
     DispatchKeyValue(sprite, "spawnflags", "1");
@@ -3989,12 +3961,27 @@ int CreateArrowSprite(float position[3], float scale, int recipient, bool distan
     DispatchKeyValue(sprite, "rendercolor", g_sMarkerColor);
     DispatchKeyValue(sprite, "renderamt", spriteAlpha);
     DispatchKeyValue(sprite, "scale", spriteScale);
+    DispatchKeyValue(sprite, "framerate", spriteFramerate);
+    DispatchKeyValue(sprite, "frame", "0");
     DispatchKeyValue(sprite, "rendermode", "5");
     DispatchKeyValue(sprite, "fademindist", "-1");
     DispatchKeyValue(sprite, "fademaxdist", "0");
     DispatchKeyValueVector(sprite, "origin", position);
     DispatchSpawn(sprite);
     AcceptEntityInput(sprite, "ShowSprite");
+
+    // env_sprite may mark itself FL_EDICT_ALWAYS/FL_EDICT_PVSCHECK while it is
+    // spawned/turned on. Those optimized transmit modes bypass SetTransmit(),
+    // which would make every recipient-specific copy visible to every player.
+    // Clear them only after the sprite is fully spawned and shown so the engine
+    // performs a per-client FULLCHECK and our SDKHook_SetTransmit can filter it.
+    if (IsValidEdict(sprite))
+    {
+        int edictFlags = GetEdictFlags(sprite);
+        edictFlags &= ~FL_EDICT_ALWAYS;
+        edictFlags &= ~FL_EDICT_PVSCHECK;
+        SetEdictFlags(sprite, edictFlags);
+    }
 
     return sprite;
 }
@@ -4015,8 +4002,42 @@ public Action Hook_PrivateMarkerSpriteTransmit(int entity, int client)
     return Plugin_Continue;
 }
 
+public Action Timer_AnimateManagedPinSprites(Handle timer)
+{
+    g_iSpriteAnimationFrame++;
+    if (g_iSpriteAnimationFrame >= g_iSpriteFrameCount)
+    {
+        g_iSpriteAnimationFrame = 0;
+    }
+
+    float frame = float(g_iSpriteAnimationFrame);
+
+    for (int sprite = MaxClients + 1; sprite < MAX_TRACKED_ENTITIES; sprite++)
+    {
+        if (!g_bManagedPinSprite[sprite])
+        {
+            continue;
+        }
+
+        if (!IsValidEntity(sprite))
+        {
+            g_bManagedPinSprite[sprite] = false;
+            continue;
+        }
+
+        if (HasSendProp(sprite, "m_flFrame"))
+        {
+            SetEntPropFloat(sprite, Prop_Send, "m_flFrame", frame);
+        }
+    }
+
+    return Plugin_Continue;
+}
+
 public Action Timer_UpdatePrivateSpriteScales(Handle timer)
 {
+    // Keep every active pin on the same policy: one private copy per human
+    // recipient, with that recipient's size recalculated once per second.
     for (int sprite = MaxClients + 1; sprite < MAX_TRACKED_ENTITIES; sprite++)
     {
         if (!g_bPrivateSpriteDistanceScaled[sprite])
@@ -4033,6 +4054,7 @@ public Action Timer_UpdatePrivateSpriteScales(Handle timer)
             g_iPrivateSpriteRecipient[sprite] = 0;
             g_iPrivateSpriteEntRef[sprite] = INVALID_ENT_REFERENCE;
             g_bPrivateSpriteDistanceScaled[sprite] = false;
+            g_bManagedPinSprite[sprite] = false;
             continue;
         }
 
@@ -4046,7 +4068,9 @@ public Action Timer_UpdatePrivateSpriteScales(Handle timer)
         float position[3];
         GetEntPropVector(sprite, Prop_Data, "m_vecAbsOrigin", position);
 
-        float desiredScale = GetDistanceBasedSpriteScale(recipient, position);
+        float desiredScale = GetMaterialAdjustedSpriteScale(
+            GetDistanceBasedSpriteScale(recipient, position)
+        );
         float currentScale = GetEntPropFloat(sprite, Prop_Send, "m_flSpriteScale");
 
         if (FloatAbs(desiredScale - currentScale) >= 0.01)
@@ -4258,7 +4282,8 @@ void ClearClientMarkersForTarget(int target)
 
     for (int client = 1; client <= MaxClients; client++)
     {
-        if (g_iClientMarkerGlowRef[client] == targetRef)
+        if (g_iClientMarkerGlowRef[client] == targetRef
+            || g_iHealthMarkerTargetRef[client] == targetRef)
         {
             ClearClientMarker(client);
         }
@@ -4287,6 +4312,7 @@ void ClearClientMarker(int client)
     }
 
     g_iClientMarkerGeneration[client]++;
+    g_iHealthMarkerTargetRef[client] = 0;
 
     RemoveMarkerEntityByRef(g_iClientMarkerLightRef[client]);
 

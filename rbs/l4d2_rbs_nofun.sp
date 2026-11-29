@@ -14,9 +14,7 @@
  * Drowning-health exploit logic derived from:
  * "[L4D & L4D2] Engine Fix" by raziEiL [disawar1].
  *
- * Witch door-damage handling derived from:
- * "l4d witch realism door fix" by HarryPotter.
- *
+ *  *
  * Tank movement / fire behavior inspired by:
  * "L4D2 Tank-on-fire Speed Booster" by DarkNoghri && Dirka_Dirka.
  *
@@ -48,12 +46,7 @@
 #define BOSS_PROTECTION_SECONDS 1.0
 #define TEAM_INFECTED 3
 #define ZOMBIECLASS_TANK 8
-#define BOSS_NORMAL_SPEED 1.0
-#define BOSS_CATCHUP_SPEED 2.0
-#define BOSS_CATCHUP_START_DISTANCE 600.0
-#define BOSS_CATCHUP_STOP_DISTANCE 500.0
 #define BOSS_FIRE_DAMAGE_DISTANCE 500.0
-#define BOSS_THINK_INTERVAL 0.50
 
 /*
  * Rules:
@@ -62,17 +55,8 @@
  * 3. Unlimited-throwable, fast-melee, projectile velocity-transfer and
  *    drowning/temp-health exploit fixes remain enabled.
  * 4. NOFUN does not use OnPlayerRunCmd or any ledge-specific timer.
- * 5. Witches and Tanks share the same boss rules:
- *      - the first legitimate Survivor hit starts 1.0 second of immunity;
- *      - burn damage only hurts while a standing Survivor is within 500 units;
- *      - farther than 600 units starts 2.0x catch-up speed;
- *      - catch-up stays active until the boss closes to 500 units.
- * 6. Witches cannot be shoved/staggered by Survivor M2 and their incoming
- *    damage force is suppressed.
- * 7. Tanks cannot be staggered.
- * 8. Witch door damage is normalized to DMG_SLASH in every game mode.
- * 9. No raw Witch forced-retarget SDKCall/gamedata path is used.
- * 10. No Tank animation hook is used.
+ * 5. Tanks cannot be staggered.
+ * 6. No Tank animation hook is used.
  */
 
 public Plugin myinfo =
@@ -94,21 +78,12 @@ int g_iDrownLastKnownHealth[MAXPLAYERS + 1];
 float g_fPainPillsDecayRate;
 ConVar g_hPainPillsDecayRate;
 
-bool g_bWitchProtectionStarted[RBS_MAX_EDICTS + 1];
-float g_fWitchImmuneUntil[RBS_MAX_EDICTS + 1];
-bool g_bWitchAggro[RBS_MAX_EDICTS + 1];
-bool g_bWitchCatchup[RBS_MAX_EDICTS + 1];
-ConVar g_hWitchSpeed;
-ConVar g_hWitchSpeedInured;
-float g_fWitchBaseSpeed;
-float g_fWitchBaseSpeedInured;
-bool g_bWitchGlobalSpeedBoosted;
 
 bool g_bTankDamageHooked[MAXPLAYERS + 1];
 bool g_bTankProtectionStarted[MAXPLAYERS + 1];
 float g_fTankImmuneUntil[MAXPLAYERS + 1];
-bool g_bTankCatchup[MAXPLAYERS + 1];
-Handle g_hBossThinkTimer = null;
+
+float g_fWitchDamageCooldownUntil = 0.0;
 
 public void OnPluginStart()
 {
@@ -120,25 +95,12 @@ public void OnPluginStart()
     HookEvent("revive_success", Event_DrownStateReset);
     HookEvent("player_incapacitated", Event_DrownStateReset);
 
-    HookEvent("witch_killed", Event_WitchKilled);
     HookEvent("tank_spawn", Event_TankSpawn);
+    HookEvent("witch_spawn", Event_WitchSpawn);
+    HookEvent("witch_harasser_set", Event_WitchHarasserSet, EventHookMode_Post);
+    HookEvent("witch_killed", Event_WitchKilled, EventHookMode_Post);
 
-    HookExistingWitchesAndDoors();
 
-    g_hWitchSpeed = FindConVar("z_witch_speed");
-    g_hWitchSpeedInured = FindConVar("z_witch_speed_inured");
-
-    if (g_hWitchSpeed != null)
-    {
-        g_fWitchBaseSpeed = g_hWitchSpeed.FloatValue;
-    }
-
-    if (g_hWitchSpeedInured != null)
-    {
-        g_fWitchBaseSpeedInured = g_hWitchSpeedInured.FloatValue;
-    }
-
-    StartBossThinkTimer();
 
     g_hPainPillsDecayRate = FindConVar("pain_pills_decay_rate");
     if (g_hPainPillsDecayRate != null)
@@ -159,7 +121,6 @@ public void OnPluginStart()
         g_bTankDamageHooked[client] = false;
         g_bTankProtectionStarted[client] = false;
         g_fTankImmuneUntil[client] = 0.0;
-        g_bTankCatchup[client] = false;
 
         if (IsClientInGame(client))
         {
@@ -177,39 +138,14 @@ public void OnPluginStart()
 
 public void OnPluginEnd()
 {
-    if (g_hBossThinkTimer != null)
-    {
-        delete g_hBossThinkTimer;
-        g_hBossThinkTimer = null;
-    }
-
-    SetWitchGlobalSpeedBoost(false);
-
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (!IsClientInGame(client))
-        {
-            continue;
-        }
-
-        if (IsTankClient(client))
-        {
-            SetTankMovementScale(client, BOSS_NORMAL_SPEED)
-        }
-
-    }
 }
 
 public void OnMapStart()
 {
-    SetWitchGlobalSpeedBoost(false);
-    ResetAllWitchState();
-
     for (int client = 1; client <= MaxClients; client++)
     {
         g_bTankProtectionStarted[client] = false;
         g_fTankImmuneUntil[client] = 0.0;
-        g_bTankCatchup[client] = false;
     }
 }
 
@@ -222,8 +158,7 @@ public void OnClientPutInServer(int client)
     g_bTankDamageHooked[client] = false;
     g_bTankProtectionStarted[client] = false;
     g_fTankImmuneUntil[client] = 0.0;
-    g_bTankCatchup[client] = false;
-
+    
     EnsureTankDamageHook(client);
 
     if (!IsFakeClient(client))
@@ -242,8 +177,7 @@ public void OnClientDisconnect(int client)
     g_bTankDamageHooked[client] = false;
     g_bTankProtectionStarted[client] = false;
     g_fTankImmuneUntil[client] = 0.0;
-    g_bTankCatchup[client] = false;
-}
+    }
 
 
 public void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
@@ -254,14 +188,8 @@ public void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
         g_fLastMeleeSwing[client] = 0.0;
         ResetDrownState(client);
 
-        if (IsClientInGame(client) && IsTankClient(client))
-        {
-            SetTankMovementScale(client, BOSS_NORMAL_SPEED)
-        }
-
         g_bTankProtectionStarted[client] = false;
         g_fTankImmuneUntil[client] = 0.0;
-        g_bTankCatchup[client] = false;
 
         if (IsHumanSurvivorAlive(client) && IsDrownPropMismatched(client))
         {
@@ -660,146 +588,68 @@ float GetSurvivorTempHealth(int client)
 
 
 
-void StartBossThinkTimer()
+void EnsureWitchDamageHook(int witch)
 {
-    if (g_hBossThinkTimer != null)
+    if (witch < 1 || witch > MaxClients || !IsClientInGame(witch))
     {
-        delete g_hBossThinkTimer;
-        g_hBossThinkTimer = null;
+        return;
     }
 
-    g_hBossThinkTimer = CreateTimer(
-        BOSS_THINK_INTERVAL,
-        Timer_NoFunBossThink,
-        _,
-        TIMER_REPEAT
-    );
+    SDKHook(witch, SDKHook_OnTakeDamage, OnNoFunWitchTakeDamage);
 }
 
-public Action Timer_NoFunBossThink(Handle timer)
+public Action OnNoFunWitchTakeDamage(
+    int victim,
+    int &attacker,
+    int &inflictor,
+    float &damage,
+    int &damagetype,
+    int &weapon,
+    float damageForce[3],
+    float damagePosition[3]
+)
 {
-    bool anyWitchCatchup = false;
-
-    for (int client = 1; client <= MaxClients; client++)
+    if (!IsWitch(victim) || damage <= 0.0)
     {
-        if (!IsClientInGame(client))
-        {
-            continue;
-        }
-
-        if (!IsTankClient(client))
-        {
-            g_bTankCatchup[client] = false;
-            continue;
-        }
-
-        float distance = GetNearestStandingSurvivorDistanceToEntity(client);
-
-        if (distance < 0.0)
-        {
-            if (g_bTankCatchup[client])
-            {
-                SetTankMovementScale(client, BOSS_NORMAL_SPEED);
-                g_bTankCatchup[client] = false;
-            }
-
-            continue;
-        }
-
-        if (!g_bTankCatchup[client]
-            && distance > BOSS_CATCHUP_START_DISTANCE)
-        {
-            SetTankMovementScale(client, BOSS_CATCHUP_SPEED);
-            g_bTankCatchup[client] = true;
-        }
-        else if (g_bTankCatchup[client]
-            && distance <= BOSS_CATCHUP_STOP_DISTANCE)
-        {
-            SetTankMovementScale(client, BOSS_NORMAL_SPEED);
-            g_bTankCatchup[client] = false;
-        }
+        return Plugin_Continue;
     }
 
-    int witch = -1;
+    float now = GetGameTime();
 
-    while ((witch = FindEntityByClassname(witch, "witch")) != -1)
+    if (now < g_fWitchDamageCooldownUntil)
     {
-        if (!g_bWitchAggro[witch])
-        {
-            g_bWitchCatchup[witch] = false;
-            continue;
-        }
-
-        float distance = GetNearestStandingSurvivorDistanceToEntity(witch);
-
-        if (distance < 0.0)
-        {
-            g_bWitchCatchup[witch] = false;
-            continue;
-        }
-
-        if (!g_bWitchCatchup[witch]
-            && distance > BOSS_CATCHUP_START_DISTANCE)
-        {
-            g_bWitchCatchup[witch] = true;
-        }
-        else if (g_bWitchCatchup[witch]
-            && distance <= BOSS_CATCHUP_STOP_DISTANCE)
-        {
-            g_bWitchCatchup[witch] = false;
-        }
-
-        if (g_bWitchCatchup[witch])
-        {
-            anyWitchCatchup = true;
-        }
+        damage = 0.0;
+        return Plugin_Changed;
     }
 
-    SetWitchGlobalSpeedBoost(anyWitchCatchup);
+    g_fWitchDamageCooldownUntil = now + BOSS_PROTECTION_SECONDS;
 
     return Plugin_Continue;
 }
 
-void SetWitchGlobalSpeedBoost(bool enabled)
+public void Event_WitchSpawn(Event event, const char[] name, bool dontBroadcast)
 {
-    if (enabled == g_bWitchGlobalSpeedBoosted)
+    int witch = GetClientOfUserId(event.GetInt("userid"));
+    if (witch > 0)
     {
-        return;
+        EnsureWitchDamageHook(witch);
     }
-
-    if (enabled)
-    {
-        if (g_hWitchSpeed != null)
-        {
-            g_fWitchBaseSpeed = g_hWitchSpeed.FloatValue;
-            g_hWitchSpeed.FloatValue =
-                g_fWitchBaseSpeed * BOSS_CATCHUP_SPEED;
-        }
-
-        if (g_hWitchSpeedInured != null)
-        {
-            g_fWitchBaseSpeedInured = g_hWitchSpeedInured.FloatValue;
-            g_hWitchSpeedInured.FloatValue =
-                g_fWitchBaseSpeedInured * BOSS_CATCHUP_SPEED;
-        }
-
-        g_bWitchGlobalSpeedBoosted = true;
-        return;
-    }
-
-    if (g_hWitchSpeed != null && g_fWitchBaseSpeed > 0.0)
-    {
-        g_hWitchSpeed.FloatValue = g_fWitchBaseSpeed;
-    }
-
-    if (g_hWitchSpeedInured != null && g_fWitchBaseSpeedInured > 0.0)
-    {
-        g_hWitchSpeedInured.FloatValue = g_fWitchBaseSpeedInured;
-    }
-
-    g_bWitchGlobalSpeedBoosted = false;
 }
 
+public void Event_WitchHarasserSet(Event event, const char[] name, bool dontBroadcast)
+{
+    if (!event.GetBool("first"))
+    {
+        return;
+    }
+
+    g_fWitchDamageCooldownUntil = GetGameTime() + BOSS_PROTECTION_SECONDS;
+}
+
+public void Event_WitchKilled(Event event, const char[] name, bool dontBroadcast)
+{
+    g_fWitchDamageCooldownUntil = 0.0;
+}
 
 void EnsureTankDamageHook(int client)
 {
@@ -868,7 +718,7 @@ public Action OnNoFunTankTakeDamage(
 
 public Action L4D2_OnStagger(int client, int source)
 {
-    if (IsTankClient(client))
+    if (IsTankClient(client) || IsWitch(client))
     {
         return Plugin_Handled;
     }
@@ -922,21 +772,6 @@ float GetNearestStandingSurvivorDistanceToEntity(int entity)
     return bestDistance;
 }
 
-void SetTankMovementScale(int tank, float scale)
-{
-    if (!IsTankClient(tank))
-    {
-        return;
-    }
-
-    SetEntPropFloat(
-        tank,
-        Prop_Send,
-        "m_flLaggedMovementValue",
-        scale
-    );
-}
-
 bool IsTankClient(int client)
 {
     return client >= 1
@@ -945,154 +780,6 @@ bool IsTankClient(int client)
         && GetClientTeam(client) == TEAM_INFECTED
         && IsPlayerAlive(client)
         && GetEntProp(client, Prop_Send, "m_zombieClass") == ZOMBIECLASS_TANK;
-}
-
-void ResetAllWitchState()
-{
-    for (int entity = 0; entity <= RBS_MAX_EDICTS; entity++)
-    {
-        g_bWitchProtectionStarted[entity] = false;
-        g_fWitchImmuneUntil[entity] = 0.0;
-        g_bWitchAggro[entity] = false;
-        g_bWitchCatchup[entity] = false;
-    }
-}
-
-void ResetWitchState(int witch)
-{
-    if (witch < 0 || witch > RBS_MAX_EDICTS)
-    {
-        return;
-    }
-
-    g_bWitchProtectionStarted[witch] = false;
-    g_fWitchImmuneUntil[witch] = 0.0;
-    g_bWitchAggro[witch] = false;
-    g_bWitchCatchup[witch] = false;
-}
-
-void HookExistingWitchesAndDoors()
-{
-    int entity = -1;
-
-    while ((entity = FindEntityByClassname(entity, "witch")) != -1)
-    {
-        HookWitch(entity);
-    }
-
-    entity = -1;
-
-    while ((entity = FindEntityByClassname(entity, "prop_door_rotating")) != -1)
-    {
-        HookDoor(entity);
-    }
-}
-
-void HookWitch(int witch)
-{
-    if (!IsWitchEntity(witch))
-    {
-        return;
-    }
-
-    SDKUnhook(witch, SDKHook_OnTakeDamage, OnWitchTakeDamage);
-    SDKHook(witch, SDKHook_OnTakeDamage, OnWitchTakeDamage);
-
-    ResetWitchState(witch);
-}
-
-void HookDoor(int door)
-{
-    if (door <= MaxClients || !IsValidEntity(door))
-    {
-        return;
-    }
-
-    SDKUnhook(door, SDKHook_OnTakeDamage, OnDoorTakeDamage);
-    SDKHook(door, SDKHook_OnTakeDamage, OnDoorTakeDamage);
-}
-
-public Action OnWitchTakeDamage(
-    int victim,
-    int &attacker,
-    int &inflictor,
-    float &damage,
-    int &damagetype,
-    int &weapon,
-    float damageForce[3],
-    float damagePosition[3]
-)
-{
-    if (!IsWitchEntity(victim) || damage <= 0.0)
-    {
-        return Plugin_Continue;
-    }
-
-    float now = GetGameTime();
-
-    /*
-     * No physical shove/knockback force from damage.
-     * Survivor M2 itself is also blocked in L4D2_OnEntityShoved.
-     */
-    damageForce[0] = 0.0;
-    damageForce[1] = 0.0;
-    damageForce[2] = 0.0;
-
-    if (!g_bWitchProtectionStarted[victim]
-        && IsSurvivorDamageSource(attacker))
-    {
-        g_bWitchProtectionStarted[victim] = true;
-        g_fWitchImmuneUntil[victim] = now + BOSS_PROTECTION_SECONDS;
-
-        damage = 0.0;
-        return Plugin_Changed;
-    }
-
-    if (g_bWitchProtectionStarted[victim]
-        && now < g_fWitchImmuneUntil[victim])
-    {
-        damage = 0.0;
-        return Plugin_Changed;
-    }
-
-    if (damagetype & DMG_BURN)
-    {
-        float distance =
-            GetNearestStandingSurvivorDistanceToEntity(victim);
-
-        if (distance > BOSS_FIRE_DAMAGE_DISTANCE)
-        {
-            damage = 0.0;
-            return Plugin_Changed;
-        }
-    }
-
-    return Plugin_Changed;
-}
-
-
-public Action OnDoorTakeDamage(
-    int door,
-    int &attacker,
-    int &inflictor,
-    float &damage,
-    int &damagetype
-)
-{
-    if (damage <= 0.0
-        || attacker == door
-        || attacker != inflictor
-        || !IsWitchEntity(attacker))
-    {
-        return Plugin_Continue;
-    }
-
-    /*
-     * Realism can add DMG_PARALYZE to Witch door hits, preventing the usual
-     * break behavior. Normalize Witch door damage to slash in every mode.
-     */
-    damagetype = DMG_SLASH;
-    return Plugin_Changed;
 }
 
 public Action L4D2_OnEntityShoved(
@@ -1106,40 +793,12 @@ public Action L4D2_OnEntityShoved(
     /*
      * Survivor M2/entity shove is never allowed to stagger either NOFUN boss.
      */
-    if (IsWitchEntity(entity) || IsTankClient(entity))
+    if (IsTankClient(entity))
     {
         return Plugin_Handled;
     }
 
     return Plugin_Continue;
-}
-
-public void L4D_OnWitchSetHarasser(int witch, int victim)
-{
-    if (!IsWitchEntity(witch))
-    {
-        return;
-    }
-
-    g_bWitchAggro[witch] =
-        victim >= 1
-        && victim <= MaxClients
-        && IsClientInGame(victim)
-        && GetClientTeam(victim) == TEAM_SURVIVOR;
-}
-
-public void Event_WitchKilled(
-    Event event,
-    const char[] name,
-    bool dontBroadcast
-)
-{
-    int witch = event.GetInt("witchid");
-
-    if (witch >= 0 && witch <= RBS_MAX_EDICTS)
-    {
-        ResetWitchState(witch);
-    }
 }
 
 public void Event_TankSpawn(
@@ -1157,8 +816,6 @@ public void Event_TankSpawn(
     EnsureTankDamageHook(tank);
     g_bTankProtectionStarted[tank] = false;
     g_fTankImmuneUntil[tank] = 0.0;
-    g_bTankCatchup[tank] = false;
-    SetTankMovementScale(tank, BOSS_NORMAL_SPEED);
 }
 
 
@@ -1203,21 +860,6 @@ bool IsSurvivorDamageSource(int client)
         && client <= MaxClients
         && IsClientInGame(client)
         && GetClientTeam(client) == TEAM_SURVIVOR;
-}
-
-bool IsWitchEntity(int entity)
-{
-    if (entity <= MaxClients
-        || entity > RBS_MAX_EDICTS
-        || !IsValidEntity(entity))
-    {
-        return false;
-    }
-
-    char classname[16];
-    GetEntityClassname(entity, classname, sizeof(classname));
-
-    return StrEqual(classname, "witch");
 }
 
 public void Event_WeaponFire(Event event, const char[] name, bool dontBroadcast)
@@ -1296,14 +938,6 @@ public void OnWeaponSwitched(int client, int weapon)
 
 public void OnEntityCreated(int entity, const char[] classname)
 {
-    if (StrEqual(classname, "witch"))
-    {
-        HookWitch(entity);
-    }
-    else if (StrEqual(classname, "prop_door_rotating"))
-    {
-        HookDoor(entity);
-    }
 
     bool survivorThrowable =
         StrEqual(classname, "pipe_bomb_projectile")
@@ -1331,14 +965,6 @@ public void OnEntityCreated(int entity, const char[] classname)
         || StrEqual(classname, "spitter_projectile"))
     {
         SDKHook(entity, SDKHook_Touch, OnProjectileTouch);
-    }
-}
-
-public void OnEntityDestroyed(int entity)
-{
-    if (entity >= 0 && entity <= RBS_MAX_EDICTS)
-    {
-        ResetWitchState(entity);
     }
 }
 

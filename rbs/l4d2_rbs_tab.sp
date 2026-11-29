@@ -1,47 +1,120 @@
+// RBS TAB v1.31: private survivor glows, roster and manual TAB + Shove equipment handling.
+// BUILD / UPDATE RULES:
+// - Keep canonical filenames l4d2_rbs_tab.sp and l4d2_rbs_tab.smx.
+// - Update from the latest approved source; preserve unrelated features and settings.
+// - Keep the existing 1.xx version scheme; increment once per released update.
+//   PLUGIN_VERSION is the single version source for myinfo.
+// - Record changes here; keep English, Portuguese (including pt-BR), and Spanish
+//   equipment messages embedded in the source, with English as fallback.
+// - Deliver the complete source; compile with spcomp and all required includes
+//   before claiming a verified build. Generate the SMX from that exact source.
+// - Test both Coop and Realism; do not reintroduce legacy automatic transfers.
+// CHANGELOG:
+// 1.31 - Move all target HP hints to RBS Vocalize; retain TAB survivor glows
+//        (including white third-strike glows), roster and equipment controls.
+// 1.30 - Shorten private giving hint to controls only in all languages.
+//        Announce both directions of each confirmed bot exchange using
+//        the original item classnames; preserve optional Announce integration.
+// 1.29 - Optional Announce item-give native after confirmed direct transfers
+//        in either direction; raw classname and actual giver/receiver names.
+//        Human giving instructions now use the private health-style hint,
+//        protected briefly from TAB HP refreshes. Drop chat help unchanged.
+// 1.28 - Human giving uses direct survivor speech inputs: Take this on the
+//        human donor, Thanks on the bot recipient. Avoid vocalize command
+//        routing/listeners for these lines; preserve all item actions.
+// 1.27 - Prioritize giving into an empty held slot before bot exchanges.
+//        Each fresh TAB + Shove press selects at most one action, with no
+//        fall-through or retry after an attempted drop, give, or exchange.
+// 1.26 - Allow direct human-to-human giving into an empty held slot; human
+//        donors vocalize Take this, human recipients get private localized
+//        giving help, and bot recipients retain Thanks. Human occupied slots
+//        retain normal drop behavior; requests and exchanges remain bot-only.
+// 1.25 - Exchange any two items in the same occupied held slot, including
+//        identical item types; retain original entity and ownership checks.
+// 1.24 - Different held-slot items are exchanged by dropping both originals
+//        and equipping the opposite entity references; best-effort rollback
+//        on failure, with primary reserve ammunition carried across.
+// 1.23 - Direct player-to-bot giving into empty slots, using the same
+//        entity-preserving transfer as bot-to-player giving; shorter drop help.
+// 1.22 - Missing-slot bot requests give the original item directly to the player;
+//        different-item requests still drop the bot item onto the ground.
+// 1.21 - TAB + fresh Shove: drop held item, request bot equipment by slot
+//        priority, request a different held-slot item, or give to an empty bot slot.
+// 1.20 - Immediate TAB input, native-model private survivor outlines and HP.
+// Dependencies: SourceMod, SDKTools, SDKHooks, MultiColors, Left4DHooks, RBS PData, SafeProxy 1.2.0+.
+// Optional integration: RBS Announce v1.39+ (RBS_AnnounceItemGive).
+// SafeProxy: https://github.com/Mikusch/safeproxy/releases/latest
+// No explicit sound playback/downloads; equipment uses native survivor vocalizations.
+// Other plugins' global survivor glows are not modified by this plugin.
 #pragma semicolon 1
 #pragma newdecls required
 
 #include <sourcemod>
 #include <sdktools>
+#include <sdkhooks>
+#include <safeproxy>
+#include <left4dhooks>
 #include <multicolors>
 #include <l4d2_rbs_pdata>
 
-#define PLUGIN_VERSION "1.16"
+#define PLUGIN_VERSION "1.31"
 
 #define TRACE_DISTANCE 3000.0
 #define TRACE_HULL_SIZE 12.0
-#define LOOK_PATH_RADIUS 128.0
-#define CHECK_INTERVAL 0.5
-#define ROSTER_HOLD_TIME 1.0
+#define GLOW_CHECK_INTERVAL 0.5
+#define TAB_TAP_MAX_DURATION 0.25 // Roster classification only; never delays glows.
+#define TAB_DOUBLE_TAP_WINDOW 0.40
+#define ROSTER_COOLDOWN 10.0
+#define TAB_GLOW_RANGE 99999
+#define TAB_GLOW_GREEN (25 + 255 * 256)
+#define TAB_GLOW_WHITE 16777215
 #define PLAYER_LIST_SEPARATOR_LENGTH 78
 #define MAX_ROSTER_MESSAGE 192
-#define SOUND_CHAT_MESSAGE_DOWNLOAD "sound/rbs/rbs-msn-message.mp3"
-#define SOUND_CHAT_MESSAGE_PLAY "rbs/rbs-msn-message.mp3"
-#define ZOMBIECLASS_TANK 8
 
 #if !defined IN_SCORE
 #define IN_SCORE (1 << 16)
 #endif
 
+#define TAB_EQUIP_SLOT_COUNT 5
+
+// Same missing-slot priority as legacy BTransfer: pills, grenade, backpack,
+// secondary, primary. At most one item action per fresh shove press.
+static const int g_iTabEquipSlotPriority[TAB_EQUIP_SLOT_COUNT] = {4, 2, 3, 1, 0};
+bool g_bTabEquipShoveDown[MAXPLAYERS + 1];
+bool g_bTabEquipSuppressShove[MAXPLAYERS + 1];
+bool g_bTabEquipUsed[MAXPLAYERS + 1];
+
 bool g_bDebug = false;
 bool g_bTabDown[MAXPLAYERS + 1];
-bool g_bRosterShownForHold[MAXPLAYERS + 1];
-float g_fNextCheck[MAXPLAYERS + 1];
-float g_fNoTargetHeldAt[MAXPLAYERS + 1];
-int g_iRememberedTargetUserId[MAXPLAYERS + 1];
-bool g_bDeadOrDying[MAXPLAYERS + 1];
-ConVar g_cvPainPillsDecayRate = null;
+float g_fTabPressedAt[MAXPLAYERS + 1];
+float g_fLastTapAt[MAXPLAYERS + 1];
+float g_fNextRosterAt[MAXPLAYERS + 1];
+int g_iGlowColor[MAXPLAYERS + 1][MAXPLAYERS + 1];
+bool g_bRoundEnded;
+float g_fNextGlowCheck[MAXPLAYERS + 1];
+bool g_bTargetDead[MAXPLAYERS + 1];
 
 public Plugin myinfo =
 {
     name = "l4d2_rbs_tab",
     author = "ribs",
-    description = "",
+    description = "Double-tap roster, private survivor glows and equipment handling",
     version = PLUGIN_VERSION,
     url = ""
 };
 
 public Action Command_TabDebug(int client, int args);
+
+// Announce owns translation, public chat, counters and logging.
+// Optional so TAB equipment actions never require Announce to be loaded.
+native bool RBS_AnnounceItemGive(const char[] giverName,
+    const char[] receiverName, const char[] itemClassname);
+
+public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errMax)
+{
+    MarkNativeAsOptional("RBS_AnnounceItemGive");
+    return APLRes_Success;
+}
 
 public void OnPluginStart()
 {
@@ -57,78 +130,92 @@ public void OnPluginStart()
         "Toggle RBS tab debug output."
     );
 
-    AddFileToDownloadsTable(SOUND_CHAT_MESSAGE_DOWNLOAD);
-
-    g_cvPainPillsDecayRate = FindConVar("pain_pills_decay_rate");
-
     HookEvent("player_death", Event_PlayerDeath, EventHookMode_Post);
-    HookEvent("tank_killed", Event_TankKilled, EventHookMode_Post);
     HookEvent("player_spawn", Event_PlayerSpawn, EventHookMode_Post);
+
+    HookEvent("round_start", Event_RoundStart, EventHookMode_Post);
+    HookEvent("round_end", Event_RoundEnd, EventHookMode_Post);
+    HookEvent("player_team", Event_PlayerTeam, EventHookMode_Post);
 
     for (int client = 1; client <= MaxClients; client++)
     {
-        g_bTabDown[client] = false;
-        g_bRosterShownForHold[client] = false;
-        g_fNextCheck[client] = 0.0;
-        g_fNoTargetHeldAt[client] = -1.0;
-        g_iRememberedTargetUserId[client] = 0;
-        g_bDeadOrDying[client] = false;
+        ResetTabClient(client, true);
     }
 }
 
 public void OnMapStart()
 {
-    AddFileToDownloadsTable(SOUND_CHAT_MESSAGE_DOWNLOAD);
+    g_bRoundEnded = false;
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        ResetTabClient(client, true);
+    }
+}
+
+public void OnMapEnd()
+{
+    ClearAllTabGlows();
+}
+
+public void OnPluginEnd()
+{
+    ClearAllTabGlows();
+}
+
+public void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
+{
+    g_bRoundEnded = false;
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        ResetTabClient(client, false);
+        g_bTargetDead[client] = false;
+    }
+}
+
+public void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
+{
+    g_bRoundEnded = true;
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        ResetTabClient(client, false);
+    }
+}
+
+public void Event_PlayerTeam(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (client > 0)
+    {
+        RemoveTargetGlows(client);
+        ResetTabClient(client, false);
+    }
 }
 
 public void OnClientPutInServer(int client)
 {
-    g_bTabDown[client] = false;
-    g_bRosterShownForHold[client] = false;
-    g_fNextCheck[client] = 0.0;
-    g_fNoTargetHeldAt[client] = -1.0;
-    g_iRememberedTargetUserId[client] = 0;
-    g_bDeadOrDying[client] = false;
+    ResetTabClient(client, true);
 }
 
 public void OnClientDisconnect(int client)
 {
-    g_bTabDown[client] = false;
-    g_bRosterShownForHold[client] = false;
-    g_fNextCheck[client] = 0.0;
-    g_fNoTargetHeldAt[client] = -1.0;
-    g_iRememberedTargetUserId[client] = 0;
-    g_bDeadOrDying[client] = false;
+    RemoveTargetGlows(client);
+    ResetTabClient(client, true);
 }
 
-void MarkTargetDead(int target, const char[] reason)
+void ResetTabClient(int client, bool resetCooldown)
 {
-    if (target < 1 || target > MaxClients || !IsClientInGame(target))
+    ClearViewerGlows(client);
+    g_bTabDown[client] = false;
+    g_bTabEquipShoveDown[client] = false;
+    g_bTabEquipSuppressShove[client] = false;
+    g_bTabEquipUsed[client] = false;
+    g_fTabPressedAt[client] = 0.0;
+    g_fLastTapAt[client] = -1.0;
+    g_fNextGlowCheck[client] = 0.0;
+    if (resetCooldown)
     {
-        return;
-    }
-
-    int deadUserId = GetClientUserId(target);
-    g_bDeadOrDying[target] = true;
-
-    for (int viewer = 1; viewer <= MaxClients; viewer++)
-    {
-        if (g_iRememberedTargetUserId[viewer] != deadUserId)
-        {
-            continue;
-        }
-
-        g_iRememberedTargetUserId[viewer] = 0;
-
-        if (IsClientInGame(viewer))
-        {
-            DebugLog(
-                "%N: remembered target cleared because %N %s",
-                viewer,
-                target,
-                reason
-            );
-        }
+        g_fNextRosterAt[client] = 0.0;
+        g_bTargetDead[client] = false;
     }
 }
 
@@ -141,19 +228,8 @@ public void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast
         return;
     }
 
-    MarkTargetDead(target, "died");
-}
-
-public void Event_TankKilled(Event event, const char[] name, bool dontBroadcast)
-{
-    int tank = GetClientOfUserId(event.GetInt("userid"));
-
-    if (tank < 1 || tank > MaxClients)
-    {
-        return;
-    }
-
-    MarkTargetDead(tank, "triggered tank_killed");
+    g_bTargetDead[target] = true;
+    RemoveTargetGlows(target);
 }
 
 public void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast)
@@ -165,7 +241,7 @@ public void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast
         return;
     }
 
-    g_bDeadOrDying[client] = false;
+    g_bTargetDead[client] = false;
 }
 
 public Action OnPlayerRunCmd(
@@ -181,180 +257,714 @@ public Action OnPlayerRunCmd(
         return Plugin_Continue;
     }
 
+    if (g_bRoundEnded)
+    {
+        return Plugin_Continue;
+    }
+
     bool tabDown = (buttons & IN_SCORE) != 0;
+    float now = GetEngineTime();
+
+    // Run equipment input on every command, independently of the glow refresh timer.
+    // Use the previous TAB state to require TAB before the fresh shove press.
+    Action equipResult = HandleTabEquipInput(client, buttons, tabDown);
 
     if (!tabDown)
     {
         if (g_bTabDown[client])
         {
+            // End the tool on the release edge, before any roster work.
             g_bTabDown[client] = false;
-            g_fNextCheck[client] = 0.0;
-            g_fNoTargetHeldAt[client] = -1.0;
-            g_bRosterShownForHold[client] = false;
-            g_iRememberedTargetUserId[client] = 0;
+            ClearViewerGlows(client);
+            g_fNextGlowCheck[client] = 0.0;
 
-            DebugLog(
-                "%N: TAB OFF - checks stopped, remembered target cleared; hint left to expire naturally",
-                client
-            );
-        }
-
-        return Plugin_Continue;
-    }
-
-    float now = GetGameTime();
-
-    if (!g_bTabDown[client])
-    {
-        g_bTabDown[client] = true;
-        g_bRosterShownForHold[client] = false;
-        g_fNoTargetHeldAt[client] = -1.0;
-        g_iRememberedTargetUserId[client] = 0;
-        g_fNextCheck[client] = now;
-
-        DebugLog("%N: TAB ON - checks started", client);
-    }
-
-    if (now < g_fNextCheck[client])
-    {
-        return Plugin_Continue;
-    }
-
-    g_fNextCheck[client] = now + CHECK_INTERVAL;
-
-    /*
-     * A newly visible player becomes the remembered target.
-     * If this check does not hit anybody, keep using the last remembered
-     * player for the remainder of this TAB hold.
-     */
-    int visibleTarget = FindVisiblePlayerTarget(client);
-
-    if (IsValidPlayerTarget(client, visibleTarget))
-    {
-        int newUserId = GetClientUserId(visibleTarget);
-
-        if (g_iRememberedTargetUserId[client] != newUserId)
-        {
-            int oldTarget = GetClientOfUserId(g_iRememberedTargetUserId[client]);
-
-            if (IsRememberedPlayerTargetValid(client, oldTarget))
+            // Press length is relevant only to double-tap recognition.
+            if (!g_bTabEquipUsed[client] && now - g_fTabPressedAt[client] < TAB_TAP_MAX_DURATION)
             {
-                DebugLog(
-                    "%N: remembered target changed %N -> %N",
-                    client,
-                    oldTarget,
-                    visibleTarget
-                );
+                if (g_fLastTapAt[client] >= 0.0
+                    && g_fTabPressedAt[client] - g_fLastTapAt[client] <= TAB_DOUBLE_TAP_WINDOW)
+                {
+                    g_fLastTapAt[client] = -1.0;
+                    if (now >= g_fNextRosterAt[client])
+                    {
+                        g_fNextRosterAt[client] = now + ROSTER_COOLDOWN;
+                        ShowPlayersInGame(client);
+                        DebugLog("%N: double tap roster shown", client);
+                    }
+                }
+                else
+                {
+                    g_fLastTapAt[client] = now;
+                }
             }
             else
             {
-                DebugLog(
-                    "%N: remembered target set -> %N",
-                    client,
-                    visibleTarget
-                );
+                g_fLastTapAt[client] = -1.0;
             }
         }
-
-        g_iRememberedTargetUserId[client] = newUserId;
-        g_fNoTargetHeldAt[client] = -1.0;
+        return equipResult;
     }
 
-    int target = GetClientOfUserId(g_iRememberedTargetUserId[client]);
-
-    if (!IsRememberedPlayerTargetValid(client, target))
+    if (!g_bTabDown[client])
     {
-        if (g_iRememberedTargetUserId[client] != 0)
-        {
-            DebugLog("%N: remembered target no longer exists", client);
-        }
-
-        g_iRememberedTargetUserId[client] = 0;
-        target = 0;
+        // Activate immediately on the press edge. No hold threshold.
+        g_bTabDown[client] = true;
+        g_bTabEquipUsed[client] = false;
+        g_fTabPressedAt[client] = now;
+        g_fNextGlowCheck[client] = now;
     }
 
-    if (target > 0)
+    if (now < g_fNextGlowCheck[client])
     {
-        int health = GetDisplayedPlayerHealth(target);
-        bool blackWhite = IsPlayerAlive(target) && IsBlackWhiteSurvivor(target);
+        return equipResult;
+    }
+    // First pass runs on the press itself; later passes refresh survivor glows.
+    g_fNextGlowCheck[client] = now + GLOW_CHECK_INTERVAL;
+    RefreshViewerGlows(client);
+    return equipResult;
+}
 
-        if (blackWhite)
-        {
-            PrintHintText(client, "%N %dhp [bw]", target, health);
-            DebugLog("%N: hint pulse -> %N %dhp [bw]", client, target, health);
-        }
-        else
-        {
-            PrintHintText(client, "%N %dhp", target, health);
-            DebugLog("%N: hint pulse -> %N %dhp", client, target, health);
-        }
 
-        // A remembered target suppresses the no-target roster path.
-        g_fNoTargetHeldAt[client] = -1.0;
+// ---------------------------------------------------------------------------
+// TAB + Shove equipment handling (manual only).
+// ---------------------------------------------------------------------------
+Action HandleTabEquipInput(int client, int &buttons, bool tabDown)
+{
+    bool shoveDown = (buttons & IN_ATTACK2) != 0;
+    bool shovePressed = shoveDown && !g_bTabEquipShoveDown[client];
+    g_bTabEquipShoveDown[client] = shoveDown;
+
+    if (!shoveDown)
+    {
+        g_bTabEquipSuppressShove[client] = false;
         return Plugin_Continue;
     }
 
-    DebugLog("%N: check - no visible or remembered player", client);
-
-    if (!g_bRosterShownForHold[client])
+    // Consume the entire shove press, even if TAB is released first. Never
+    // turn a handled equipment gesture into a delayed normal shove.
+    if (g_bTabEquipSuppressShove[client])
     {
-        if (g_fNoTargetHeldAt[client] < 0.0)
-        {
-            g_fNoTargetHeldAt[client] = now;
-            DebugLog("%N: roster hold started", client);
-        }
-        else if (now - g_fNoTargetHeldAt[client] >= ROSTER_HOLD_TIME)
-        {
-            g_bRosterShownForHold[client] = true;
-
-            PlayRosterSoundToClient(client);
-            ShowPlayersInGame(client);
-
-            DebugLog(
-                "%N: roster shown after %.1fs without a target",
-                client,
-                ROSTER_HOLD_TIME
-            );
-        }
+        buttons &= ~IN_ATTACK2;
+        return Plugin_Changed;
     }
 
-    return Plugin_Continue;
+    if (!tabDown || !g_bTabDown[client] || !shovePressed
+        || !IsTabEquipSurvivorReady(client))
+    {
+        return Plugin_Continue;
+    }
+
+    g_bTabEquipSuppressShove[client] = true;
+    g_bTabEquipUsed[client] = true;
+    g_fLastTapAt[client] = -1.0;
+    buttons &= ~IN_ATTACK2;
+    // Dispatch exactly once per physical shove press. The suppression latch
+    // above is set before dispatch and remains set until shove is released.
+    PerformTabEquipAction(client);
+    return Plugin_Changed;
 }
 
-int FindVisiblePlayerTarget(int client)
+bool IsTabEquipSurvivorReady(int client)
 {
-    int directEntity = -1;
-    float lookEnd[3];
+    return IsTargetLifeValid(client)
+        && GetClientTeam(client) == 2
+        && GetEntProp(client, Prop_Send, "m_isIncapacitated", 1) == 0
+        && GetEntProp(client, Prop_Send, "m_isHangingFromLedge", 1) == 0
+        && GetEntPropEnt(client, Prop_Send, "m_reviveOwner") <= 0
+        && (!HasEntProp(client, Prop_Send, "m_reviveTarget")
+            || GetEntPropEnt(client, Prop_Send, "m_reviveTarget") <= 0);
+}
 
-    TraceLookRay(client, directEntity, lookEnd);
+bool IsTabEquipBot(int client)
+{
+    // Idle players are represented by a fake survivor client.
+    return IsTabEquipSurvivor(client) && IsFakeClient(client);
+}
 
-    // 1) Exact ray hit always wins.
-    if (IsValidPlayerTarget(client, directEntity)
-        && HasClearViewToPlayer(client, directEntity))
+bool IsTabEquipSurvivor(int client)
+{
+    return client >= 1 && client <= MaxClients && IsClientInGame(client)
+        && GetClientTeam(client) == 2 && IsPlayerAlive(client);
+}
+
+int FindTabEquipSurvivor(int client)
+{
+    // Fresh aim for manual equipment handling.
+    int entity = -1;
+    float hitPosition[3];
+    TraceLookRay(client, entity, hitPosition);
+    if (entity >= 1 && entity <= MaxClients)
     {
-        DebugLog("%N: selected exact ray -> %N", client, directEntity);
-        return directEntity;
+        return IsTabEquipSurvivor(entity) ? entity : -1;
+    }
+    if (IsWitchEntity(entity))
+    {
+        return -1;
     }
 
-    // 2) Small hull around the crosshair path.
-    int hullEntity = TraceLookHull(client);
-    if (IsValidPlayerTarget(client, hullEntity)
-        && HasClearViewToPlayer(client, hullEntity))
-    {
-        DebugLog("%N: selected hull -> %N", client, hullEntity);
-        return hullEntity;
-    }
+    // Small crosshair hull for near misses. A direct client hit never falls
+    // through to another survivor behind or beside that client.
+    entity = TraceLookHull(client);
+    return IsTabEquipSurvivor(entity) && HasClearViewToPlayer(client, entity) ? entity : -1;
+}
 
-    // 3) Wider fallback: nearest visible player inside a narrow tube around
-    // the look path. The path ends at the first world/entity obstruction.
-    int proximityEntity = FindPlayerNearLookPath(client, lookEnd);
-    if (proximityEntity > 0)
-    {
-        DebugLog("%N: selected proximity -> %N", client, proximityEntity);
-        return proximityEntity;
-    }
+bool IsTabEquipItem(int entity)
+{
+    return entity > MaxClients && IsValidEntity(entity);
+}
 
+int GetTabEquipHeldSlot(int client, int &item)
+{
+    item = GetEntPropEnt(client, Prop_Send, "m_hActiveWeapon");
+    if (!IsTabEquipItem(item))
+    {
+        return -1;
+    }
+    for (int slot = 0; slot < TAB_EQUIP_SLOT_COUNT; slot++)
+    {
+        if (GetPlayerWeaponSlot(client, slot) == item)
+        {
+            return slot;
+        }
+    }
     return -1;
+}
+
+// Every selected branch returns after its first attempt, successful or not.
+// Never re-evaluate changed inventory slots within the same gesture.
+void PerformTabEquipAction(int client)
+{
+    int heldItem;
+    int heldSlot = GetTabEquipHeldSlot(client, heldItem);
+    int target = FindTabEquipSurvivor(client);
+
+    // Human targets can receive a held item into an empty slot, but cannot
+    // be forced to give or exchange anything. If that slot is occupied,
+    // retain the original non-bot drop behavior.
+    if (target != -1 && !IsTabEquipBot(target) && heldSlot >= 0
+        && !IsTabEquipItem(GetPlayerWeaponSlot(target, heldSlot)))
+    {
+        if (IsTabEquipSurvivorReady(target))
+        {
+            GiveTabEquipItem(client, target, heldSlot, heldItem);
+        }
+        return;
+    }
+
+    // 1. No aimed-at bot or eligible human recipient: drop the held item.
+    if (!IsTabEquipBot(target))
+    {
+        if (heldSlot >= 0 && DropTabEquipItem(client, heldSlot, heldItem) != INVALID_ENT_REFERENCE)
+        {
+            ShowTabEquipDropHelp(client);
+        }
+        return;
+    }
+
+    int bot = target;
+    // An aimed-at but temporarily unavailable bot is NOT empty space.
+    if (!IsTabEquipSurvivorReady(bot))
+    {
+        return;
+    }
+
+    // 2. Request an item in a slot that the player is missing. Give the
+    // original item directly to the player, without a ground drop.
+    for (int i = 0; i < sizeof(g_iTabEquipSlotPriority); i++)
+    {
+        int slot = g_iTabEquipSlotPriority[i];
+        int missingSlotItem = GetPlayerWeaponSlot(bot, slot);
+        if (!IsTabEquipItem(GetPlayerWeaponSlot(client, slot)) && IsTabEquipItem(missingSlotItem))
+        {
+            GiveTabEquipItem(bot, client, slot, missingSlotItem);
+            return;
+        }
+    }
+
+    if (heldSlot < 0)
+    {
+        return;
+    }
+
+    int botItem = GetPlayerWeaponSlot(bot, heldSlot);
+    if (!IsTabEquipItem(botItem))
+    {
+        // 3. Give into the bot's empty held slot before considering exchanges.
+        // End this gesture even if the direct transfer fails.
+        GiveTabEquipItem(client, bot, heldSlot, heldItem);
+        return;
+    }
+
+    // 4. Same occupied slot, regardless of item type: drop both originals
+    // and equip the exact opposite item entities. No further action this press.
+    ExchangeTabEquipItems(client, bot, heldSlot, heldItem, botItem);
+    return;
+}
+
+// Return an entity reference only for a confirmed drop of the original item.
+int DropTabEquipItem(int owner, int slot, int item)
+{
+    if (!IsTabEquipSurvivorReady(owner) || !IsTabEquipItem(item)
+        || GetPlayerWeaponSlot(owner, slot) != item
+        || !HasEntProp(item, Prop_Send, "m_hOwnerEntity")
+        || GetEntPropEnt(item, Prop_Send, "m_hOwnerEntity") != owner)
+    {
+        return INVALID_ENT_REFERENCE;
+    }
+
+    int itemRef = EntIndexToEntRef(item);
+    SDKHooks_DropWeapon(owner, item);
+    item = EntRefToEntIndex(itemRef);
+    if (!IsTabEquipItem(item) || !IsClientInGame(owner)
+        || GetPlayerWeaponSlot(owner, slot) == item
+        || GetEntPropEnt(item, Prop_Send, "m_hOwnerEntity") != -1)
+    {
+        return INVALID_ENT_REFERENCE;
+    }
+    return itemRef;
+}
+
+// A human may give to any ready survivor; a bot may give only to a human.
+// Idle-controlled survivors count as bots. Exchanges validate bot-only
+// targeting separately, so this broader pair check cannot enable human swaps.
+bool IsTabEquipGivePair(int donor, int receiver)
+{
+    return donor != receiver
+        && IsTabEquipSurvivorReady(donor) && IsTabEquipSurvivorReady(receiver)
+        && (IsHumanClient(donor)
+            || (IsTabEquipBot(donor) && IsHumanClient(receiver)));
+}
+
+// Target the actual speaker directly, bypassing vocalize command listeners
+// that may redirect a human's command to an aimed-at survivor bot.
+void SpeakTabEquipConcept(int client, const char[] concept)
+{
+    if (!IsTabEquipSurvivor(client))
+    {
+        return;
+    }
+    SetVariantString(concept);
+    AcceptEntityInput(client, "SpeakResponseConcept");
+}
+
+// A missing native or suppressed announcement never changes equipment success.
+void AnnounceTabEquipGive(const char[] giverName, const char[] receiverName, const char[] itemClassname)
+{
+    if (itemClassname[0] != '\0'
+        && GetFeatureStatus(FeatureType_Native, "RBS_AnnounceItemGive") == FeatureStatus_Available)
+    {
+        RBS_AnnounceItemGive(giverName, receiverName, itemClassname);
+    }
+}
+
+// Give the existing entity directly into an empty slot in either direction.
+// Never drop or recreate the weapon, or generate an ammunition reward.
+bool GiveTabEquipItem(int donor, int receiver, int slot, int item)
+{
+    if (!IsTabEquipGivePair(donor, receiver)
+        || slot < 0 || slot >= TAB_EQUIP_SLOT_COUNT
+        || !IsTabEquipItem(item) || GetPlayerWeaponSlot(donor, slot) != item
+        || IsTabEquipItem(GetPlayerWeaponSlot(receiver, slot))
+        || !HasEntProp(item, Prop_Send, "m_hOwnerEntity")
+        || GetEntPropEnt(item, Prop_Send, "m_hOwnerEntity") != donor)
+    {
+        return false;
+    }
+
+    // Capture the original entity classname and actual participant names
+    // before changing inventory ownership. No item name translation in TAB.
+    char giverName[MAX_NAME_LENGTH];
+    char receiverName[MAX_NAME_LENGTH];
+    char itemClassname[64];
+    GetClientName(donor, giverName, sizeof(giverName));
+    GetClientName(receiver, receiverName, sizeof(receiverName));
+    GetEntityClassname(item, itemClassname, sizeof(itemClassname));
+
+    bool donorIsBot = IsTabEquipBot(donor);
+    int itemRef = EntIndexToEntRef(item);
+    int donorUserId = GetClientUserId(donor);
+    int receiverUserId = GetClientUserId(receiver);
+    // Primary reserve ammo belongs to the survivor, unlike clip/upgrades.
+    int reserve = slot == 0 ? L4D_GetReserveAmmo(donor, item) : 0;
+    if (!RemovePlayerItem(donor, item))
+    {
+        return false;
+    }
+
+    item = EntRefToEntIndex(itemRef);
+    if (IsTabEquipItem(item) && GetClientOfUserId(donorUserId) == donor
+        && GetClientOfUserId(receiverUserId) == receiver
+        && IsTabEquipGivePair(donor, receiver)
+        && GetPlayerWeaponSlot(donor, slot) != item
+        && !IsTabEquipItem(GetPlayerWeaponSlot(receiver, slot)))
+    {
+        int owner = GetEntPropEnt(item, Prop_Send, "m_hOwnerEntity");
+        if (owner == -1 || owner == donor)
+        {
+            if (donorIsBot)
+            {
+                FakeClientCommand(donor, "vocalize PlayerAlertGiveItem");
+            }
+            EquipPlayerWeapon(receiver, item);
+            item = EntRefToEntIndex(itemRef);
+            if (IsTabEquipItem(item) && GetClientOfUserId(receiverUserId) == receiver
+                && GetPlayerWeaponSlot(receiver, slot) == item
+                && GetEntPropEnt(item, Prop_Send, "m_hOwnerEntity") == receiver)
+            {
+                if (slot == 0)
+                {
+                    if (GetClientOfUserId(donorUserId) == donor
+                        && !IsTabEquipItem(GetPlayerWeaponSlot(donor, slot)))
+                    {
+                        L4D_SetReserveAmmo(donor, item, 0);
+                    }
+                    L4D_SetReserveAmmo(receiver, item, reserve);
+                }
+                if (!donorIsBot)
+                {
+                    if (GetClientOfUserId(donorUserId) == donor && IsHumanClient(donor))
+                    {
+                        SpeakTabEquipConcept(donor, "PlayerAlertGiveItem");
+                    }
+                    if (GetClientOfUserId(receiverUserId) == receiver)
+                    {
+                        if (IsTabEquipBot(receiver))
+                        {
+                            SpeakTabEquipConcept(receiver, "PlayerThanks");
+                        }
+                        else if (IsHumanClient(receiver)
+                            && GetClientOfUserId(donorUserId) == donor && IsHumanClient(donor))
+                        {
+                            ShowTabEquipReceivedHelp(receiver);
+                        }
+                    }
+                }
+
+                // Only a confirmed direct give is announced, once.
+                AnnounceTabEquipGive(giverName, receiverName, itemClassname);
+                return true;
+            }
+        }
+    }
+
+    // Restore the same entity to its original donor on a failed attach.
+    item = EntRefToEntIndex(itemRef);
+    if (IsTabEquipItem(item) && GetClientOfUserId(donorUserId) == donor
+        && IsTabEquipSurvivorReady(donor))
+    {
+        int owner = GetEntPropEnt(item, Prop_Send, "m_hOwnerEntity");
+        if ((owner == -1 || owner == donor)
+            && !IsTabEquipItem(GetPlayerWeaponSlot(donor, slot)))
+        {
+            EquipPlayerWeapon(donor, item);
+        }
+        item = EntRefToEntIndex(itemRef);
+        if (IsTabEquipItem(item) && GetPlayerWeaponSlot(donor, slot) == item
+            && GetEntPropEnt(item, Prop_Send, "m_hOwnerEntity") == donor)
+        {
+            if (slot == 0)
+            {
+                L4D_SetReserveAmmo(donor, item, reserve);
+            }
+            return false;
+        }
+    }
+    LogError("TAB direct equipment give failed; original item could not be restored (slot %d).", slot);
+    return false;
+}
+
+// Check identity and ownership after every engine operation. Entity references
+// include a serial number, so a recycled entity index cannot be picked up.
+bool OwnsTabEquipRef(int client, int slot, int itemRef)
+{
+    int item = EntRefToEntIndex(itemRef);
+    return IsTabEquipSurvivorReady(client) && IsTabEquipItem(item)
+        && GetPlayerWeaponSlot(client, slot) == item
+        && HasEntProp(item, Prop_Send, "m_hOwnerEntity")
+        && GetEntPropEnt(item, Prop_Send, "m_hOwnerEntity") == client;
+}
+
+bool EquipDroppedTabEquipRef(int client, int slot, int itemRef)
+{
+    int item = EntRefToEntIndex(itemRef);
+    if (!IsTabEquipSurvivorReady(client) || !IsTabEquipItem(item)
+        || IsTabEquipItem(GetPlayerWeaponSlot(client, slot))
+        || !HasEntProp(item, Prop_Send, "m_hOwnerEntity")
+        || GetEntPropEnt(item, Prop_Send, "m_hOwnerEntity") != -1)
+    {
+        return false;
+    }
+    EquipPlayerWeapon(client, item);
+    return OwnsTabEquipRef(client, slot, itemRef);
+}
+
+// Restore only the original entity, never a nearby item or a new copy.
+bool RestoreTabEquipExchangeItem(int client, int slot, int itemRef, int reserve)
+{
+    if (!OwnsTabEquipRef(client, slot, itemRef)
+        && !EquipDroppedTabEquipRef(client, slot, itemRef))
+    {
+        return false;
+    }
+    if (slot == 0)
+    {
+        L4D_SetReserveAmmo(client, EntRefToEntIndex(itemRef), reserve);
+    }
+    return true;
+}
+
+bool ExchangeTabEquipItems(int client, int bot, int slot, int heldItem, int botItem)
+{
+    if (!IsHumanClient(client) || !IsTabEquipBot(bot)
+        || !IsTabEquipGivePair(client, bot)
+        || slot < 0 || slot >= TAB_EQUIP_SLOT_COUNT
+        || !IsTabEquipItem(heldItem) || !IsTabEquipItem(botItem)
+        || heldItem == botItem)
+    {
+        return false;
+    }
+
+    int playerRef = EntIndexToEntRef(heldItem);
+    int botRef = EntIndexToEntRef(botItem);
+    if (!OwnsTabEquipRef(client, slot, playerRef)
+        || !OwnsTabEquipRef(bot, slot, botRef))
+    {
+        return false;
+    }
+    // Snapshot the original names and item classnames before either drop.
+    char playerName[MAX_NAME_LENGTH];
+    char botName[MAX_NAME_LENGTH];
+    char playerItemClassname[64];
+    char botItemClassname[64];
+    GetClientName(client, playerName, sizeof(playerName));
+    GetClientName(bot, botName, sizeof(botName));
+    GetEntityClassname(heldItem, playerItemClassname, sizeof(playerItemClassname));
+    GetEntityClassname(botItem, botItemClassname, sizeof(botItemClassname));
+
+    int playerUserId = GetClientUserId(client);
+    int botUserId = GetClientUserId(bot);
+    int playerReserve = slot == 0 ? L4D_GetReserveAmmo(client, heldItem) : 0;
+    int botReserve = slot == 0 ? L4D_GetReserveAmmo(bot, botItem) : 0;
+
+    // Both drops must succeed before either pickup. Perform the entire
+    // exchange in this command, with no timer or ground proximity search.
+    if (DropTabEquipItem(client, slot, heldItem) == playerRef
+        && GetClientOfUserId(playerUserId) == client
+        && GetClientOfUserId(botUserId) == bot
+        && IsTabEquipGivePair(client, bot)
+        && OwnsTabEquipRef(bot, slot, botRef)
+        && DropTabEquipItem(bot, slot, EntRefToEntIndex(botRef)) == botRef
+        && GetClientOfUserId(playerUserId) == client
+        && GetClientOfUserId(botUserId) == bot
+        && IsTabEquipGivePair(client, bot)
+        && EquipDroppedTabEquipRef(client, slot, botRef)
+        && GetClientOfUserId(playerUserId) == client
+        && GetClientOfUserId(botUserId) == bot
+        && IsTabEquipGivePair(client, bot)
+        && EquipDroppedTabEquipRef(bot, slot, playerRef)
+        && GetClientOfUserId(playerUserId) == client
+        && GetClientOfUserId(botUserId) == bot
+        && IsTabEquipGivePair(client, bot)
+        && OwnsTabEquipRef(client, slot, botRef)
+        && OwnsTabEquipRef(bot, slot, playerRef))
+    {
+        if (slot == 0)
+        {
+            // Clear the old ammo types before assigning the incoming reserves.
+            // This also handles exchanges between weapons sharing an ammo type.
+            L4D_SetReserveAmmo(client, EntRefToEntIndex(playerRef), 0);
+            L4D_SetReserveAmmo(bot, EntRefToEntIndex(botRef), 0);
+            L4D_SetReserveAmmo(client, EntRefToEntIndex(botRef), botReserve);
+            L4D_SetReserveAmmo(bot, EntRefToEntIndex(playerRef), playerReserve);
+        }
+        FakeClientCommand(bot, "vocalize PlayerAlertGiveItem");
+        // Report both completed legs, even when the classnames are identical.
+        // Neither call changes inventory or causes another equipment action.
+        AnnounceTabEquipGive(playerName, botName, playerItemClassname);
+        AnnounceTabEquipGive(botName, playerName, botItemClassname);
+        return true;
+    }
+
+    // Roll back a partial exchange: first release any swapped entity, then
+    // try to return each original. Never displace unrelated items or create
+    // replacements if the engine or another plugin has removed an entity.
+    if (GetClientOfUserId(playerUserId) == client && OwnsTabEquipRef(client, slot, botRef))
+    {
+        DropTabEquipItem(client, slot, EntRefToEntIndex(botRef));
+    }
+    if (GetClientOfUserId(botUserId) == bot && OwnsTabEquipRef(bot, slot, playerRef))
+    {
+        DropTabEquipItem(bot, slot, EntRefToEntIndex(playerRef));
+    }
+    bool playerRestored = GetClientOfUserId(playerUserId) == client
+        && RestoreTabEquipExchangeItem(client, slot, playerRef, playerReserve);
+    bool botRestored = GetClientOfUserId(botUserId) == bot
+        && RestoreTabEquipExchangeItem(bot, slot, botRef, botReserve);
+    if (!playerRestored || !botRestored)
+    {
+        LogError("TAB equipment exchange failed; original items could not both be restored (slot %d).", slot);
+    }
+    return false;
+}
+
+void ShowTabEquipDropHelp(int client)
+{
+    if (!IsHumanClient(client))
+    {
+        return;
+    }
+    char code[16];
+    GetClientLanguageCode(client, code, sizeof(code));
+    if (StrEqual(code, "bp", false) || StrContains(code, "pt", false) == 0)
+    {
+        PrintToChat(client, "\x04[RBS TAB]\x01 Segure TAB e pressione o botão de empurrar para soltar o item em mãos.");
+    }
+    else if (StrContains(code, "es", false) == 0)
+    {
+        PrintToChat(client, "\x04[RBS TAB]\x01 Mantén TAB y pulsa el botón de empujar para soltar el objeto que tienes en las manos.");
+    }
+    else
+    {
+        PrintToChat(client, "\x04[RBS TAB]\x01 Hold TAB and press Shove to drop the item you're holding.");
+    }
+}
+
+// Private hint controls for the human recipient.
+void ShowTabEquipReceivedHelp(int recipient)
+{
+    if (!IsHumanClient(recipient))
+    {
+        return;
+    }
+    char code[16];
+    GetClientLanguageCode(recipient, code, sizeof(code));
+    if (StrEqual(code, "bp", false) || StrContains(code, "pt", false) == 0)
+    {
+        PrintHintText(recipient, "Para dar um item, mire em um sobrevivente, segure TAB e pressione o botão de empurrar.");
+    }
+    else if (StrContains(code, "es", false) == 0)
+    {
+        PrintHintText(recipient, "Para dar un objeto, apunta a un superviviente, mantén TAB y pulsa el botón de empujar.");
+    }
+    else
+    {
+        PrintHintText(recipient, "To give an item, aim at a survivor, hold TAB and press Shove.");
+    }
+}
+
+bool IsWitchEntity(int entity)
+{
+    if (entity <= MaxClients || !IsValidEntity(entity))
+    {
+        return false;
+    }
+    char classname[32];
+    GetEntityClassname(entity, classname, sizeof(classname));
+    return StrEqual(classname, "witch") || StrEqual(classname, "witch_bride");
+}
+
+// Override the actual survivor's networked glow for this recipient only.
+// No props, model copies, animation merging, or global glow writes.
+void RefreshViewerGlows(int viewer)
+{
+    if (!g_bTabDown[viewer])
+    {
+        return;
+    }
+
+    for (int target = 1; target <= MaxClients; target++)
+    {
+        if (target == viewer || !IsTargetLifeValid(target) || GetClientTeam(target) != 2)
+        {
+            RemoveTabGlow(viewer, target);
+            continue;
+        }
+        if (!HasEntProp(target, Prop_Send, "m_iGlowType")
+            || !HasEntProp(target, Prop_Send, "m_nGlowRange")
+            || !HasEntProp(target, Prop_Send, "m_glowColorOverride"))
+        {
+            RemoveTabGlow(viewer, target);
+            continue;
+        }
+
+        int color = IsBlackWhiteSurvivor(target) ? TAB_GLOW_WHITE : TAB_GLOW_GREEN;
+        if (g_iGlowColor[viewer][target] == 0)
+        {
+            // Force the real player into this viewer's snapshots while TAB
+            // is held, even when the usual PVS would omit the survivor.
+            SafeProxy_SetProp(target, "m_iGlowType", 3, viewer);
+            SafeProxy_SetProp(target, "m_nGlowRange", TAB_GLOW_RANGE, viewer);
+            if (HasEntProp(target, Prop_Send, "m_nGlowRangeMin"))
+            {
+                SafeProxy_SetProp(target, "m_nGlowRangeMin", 0, viewer);
+            }
+            if (HasEntProp(target, Prop_Send, "m_bFlashing"))
+            {
+                SafeProxy_SetProp(target, "m_bFlashing", 0, viewer);
+            }
+            SafeProxy_SetTransmit(target, SafeProxyTransmit_Force, viewer);
+        }
+        if (g_iGlowColor[viewer][target] != color)
+        {
+            SafeProxy_SetProp(target, "m_glowColorOverride", color, viewer);
+            g_iGlowColor[viewer][target] = color;
+        }
+    }
+}
+
+void RemoveTabGlow(int viewer, int target)
+{
+    if (g_iGlowColor[viewer][target] == 0)
+    {
+        return;
+    }
+    g_iGlowColor[viewer][target] = 0;
+
+    // SafeProxy also removes overrides automatically on entity removal,
+    // recipient disconnect, plugin unload and map change.
+    if (!IsClientConnected(viewer) || !IsClientInGame(target))
+    {
+        return;
+    }
+
+    // Remove only this plugin's overrides, never restore a stale snapshot
+    // or write over Vocalize, Realism, or the game's actual glow values.
+    SafeProxy_UnsetProp(target, "m_iGlowType", viewer);
+    SafeProxy_UnsetProp(target, "m_nGlowRange", viewer);
+    SafeProxy_UnsetProp(target, "m_glowColorOverride", viewer);
+    if (HasEntProp(target, Prop_Send, "m_nGlowRangeMin"))
+    {
+        SafeProxy_UnsetProp(target, "m_nGlowRangeMin", viewer);
+    }
+    if (HasEntProp(target, Prop_Send, "m_bFlashing"))
+    {
+        SafeProxy_UnsetProp(target, "m_bFlashing", viewer);
+    }
+    SafeProxy_UnsetTransmit(target, viewer);
+}
+
+void ClearViewerGlows(int viewer)
+{
+    for (int target = 1; target <= MaxClients; target++)
+    {
+        RemoveTabGlow(viewer, target);
+    }
+}
+
+void RemoveTargetGlows(int target)
+{
+    for (int viewer = 1; viewer <= MaxClients; viewer++)
+    {
+        RemoveTabGlow(viewer, target);
+    }
+}
+
+void ClearAllTabGlows()
+{
+    for (int viewer = 1; viewer <= MaxClients; viewer++)
+    {
+        ClearViewerGlows(viewer);
+    }
 }
 
 bool TraceLookRay(int client, int &entity, float hitPosition[3])
@@ -445,71 +1055,6 @@ int TraceLookHull(int client)
     return entity;
 }
 
-int FindPlayerNearLookPath(int client, const float lookEnd[3])
-{
-    float eyePosition[3];
-    GetClientEyePosition(client, eyePosition);
-
-    int nearestPlayer = -1;
-    float nearestPathDistance = LOOK_PATH_RADIUS + 1.0;
-    float nearestViewerDistance = 0.0;
-
-    for (int target = 1; target <= MaxClients; target++)
-    {
-        if (!IsValidPlayerTarget(client, target))
-        {
-            continue;
-        }
-
-        float targetPosition[3];
-        GetPlayerAimPosition(target, targetPosition);
-
-        float pathDistance = GetPointToLineSegmentDistance(
-            targetPosition,
-            eyePosition,
-            lookEnd
-        );
-
-        if (pathDistance > LOOK_PATH_RADIUS)
-        {
-            continue;
-        }
-
-        if (!HasClearViewToPlayer(client, target))
-        {
-            continue;
-        }
-
-        float viewerDistance = GetVectorDistance(eyePosition, targetPosition);
-
-        // Prefer whoever is closest to the crosshair path.
-        // If almost tied, prefer the nearer player.
-        if (nearestPlayer > 0
-            && pathDistance >= nearestPathDistance - 0.01
-            && (pathDistance > nearestPathDistance + 0.01
-                || viewerDistance >= nearestViewerDistance))
-        {
-            continue;
-        }
-
-        nearestPlayer = target;
-        nearestPathDistance = pathDistance;
-        nearestViewerDistance = viewerDistance;
-    }
-
-    if (nearestPlayer > 0)
-    {
-        DebugLog(
-            "%N: proximity candidate %N is %.1f units from look path",
-            client,
-            nearestPlayer,
-            nearestPathDistance
-        );
-    }
-
-    return nearestPlayer;
-}
-
 bool HasClearViewToPlayer(int viewer, int target)
 {
     float eyePosition[3];
@@ -559,66 +1104,13 @@ bool HasClearViewToPlayer(int viewer, int target)
     return false;
 }
 
-void GetPlayerAimPosition(int target, float position[3])
-{
-    GetClientAbsOrigin(target, position);
-    position[2] += 40.0;
-}
-
-float GetPointToLineSegmentDistance(
-    const float point[3],
-    const float segmentStart[3],
-    const float segmentEnd[3])
-{
-    float segment[3];
-    float pointOffset[3];
-
-    segment[0] = segmentEnd[0] - segmentStart[0];
-    segment[1] = segmentEnd[1] - segmentStart[1];
-    segment[2] = segmentEnd[2] - segmentStart[2];
-
-    pointOffset[0] = point[0] - segmentStart[0];
-    pointOffset[1] = point[1] - segmentStart[1];
-    pointOffset[2] = point[2] - segmentStart[2];
-
-    float segmentLengthSquared =
-        segment[0] * segment[0]
-        + segment[1] * segment[1]
-        + segment[2] * segment[2];
-
-    if (segmentLengthSquared <= 0.0)
-    {
-        return GetVectorDistance(point, segmentStart);
-    }
-
-    float fraction =
-        (
-            pointOffset[0] * segment[0]
-            + pointOffset[1] * segment[1]
-            + pointOffset[2] * segment[2]
-        )
-        / segmentLengthSquared;
-
-    if (fraction < 0.0)
-    {
-        fraction = 0.0;
-    }
-    else if (fraction > 1.0)
-    {
-        fraction = 1.0;
-    }
-
-    float closestPoint[3];
-    closestPoint[0] = segmentStart[0] + segment[0] * fraction;
-    closestPoint[1] = segmentStart[1] + segment[1] * fraction;
-    closestPoint[2] = segmentStart[2] + segment[2] * fraction;
-
-    return GetVectorDistance(point, closestPoint);
-}
-
 public bool TraceFilter_IgnoreViewer(int entity, int contentsMask, any data)
 {
-    return entity != data;
+    if (entity == data)
+    {
+        return false;
+    }
+    return true;
 }
 
 bool IsHumanClient(int client)
@@ -634,7 +1126,7 @@ bool IsTargetLifeValid(int target)
     if (target < 1
         || target > MaxClients
         || !IsClientInGame(target)
-        || g_bDeadOrDying[target]
+        || g_bTargetDead[target]
         || !IsPlayerAlive(target))
     {
         return false;
@@ -646,145 +1138,14 @@ bool IsTargetLifeValid(int target)
         return false;
     }
 
-    if (GetClientTeam(target) == 3)
-    {
-        // Do not treat an infected ghost as a live visible target.
-        if (HasEntProp(target, Prop_Send, "m_isGhost")
-            && GetEntProp(target, Prop_Send, "m_isGhost") != 0)
-        {
-            return false;
-        }
-
-        /*
-         * L4D2 keeps a dying Tank alive as a client entity for a short
-         * transition and can reset its health near z_tank_health during that
-         * window. m_isIncapacitated is the reliable "Tank is dying" signal
-         * used by established Tank damage plugins.
-         */
-        if (HasEntProp(target, Prop_Send, "m_zombieClass")
-            && GetEntProp(target, Prop_Send, "m_zombieClass") == ZOMBIECLASS_TANK
-            && HasEntProp(target, Prop_Send, "m_isIncapacitated")
-            && GetEntProp(target, Prop_Send, "m_isIncapacitated") != 0)
-        {
-            return false;
-        }
-    }
-
     return true;
-}
-
-bool IsValidPlayerTarget(int viewer, int target)
-{
-    if (target == viewer || !IsTargetLifeValid(target))
-    {
-        return false;
-    }
-
-    int team = GetClientTeam(target);
-    return team == 2 || team == 3;
-}
-
-bool IsRememberedPlayerTargetValid(int viewer, int target)
-{
-    if (target == viewer || !IsTargetLifeValid(target))
-    {
-        return false;
-    }
-
-    int team = GetClientTeam(target);
-    return team == 2 || team == 3;
-}
-
-int GetDisplayedPlayerHealth(int client)
-{
-    if (!IsTargetLifeValid(client))
-    {
-        return 0;
-    }
-
-    int permanentHealth = GetClientHealth(client);
-
-    if (GetClientTeam(client) != 2 || !IsPlayerAlive(client))
-    {
-        return permanentHealth;
-    }
-
-    return permanentHealth + GetSurvivorTemporaryHealth(client);
-}
-
-int GetSurvivorTemporaryHealth(int client)
-{
-    if (!HasEntProp(client, Prop_Send, "m_healthBuffer")
-        || !HasEntProp(client, Prop_Send, "m_healthBufferTime"))
-    {
-        return 0;
-    }
-
-    // Incapacitated survivors do not use the normal pills/adrenaline buffer
-    // as their visible health value.
-    if (HasEntProp(client, Prop_Send, "m_isIncapacitated")
-        && GetEntProp(client, Prop_Send, "m_isIncapacitated") != 0)
-    {
-        return 0;
-    }
-
-    float decayRate = 0.27;
-
-    if (g_cvPainPillsDecayRate != null)
-    {
-        decayRate = g_cvPainPillsDecayRate.FloatValue;
-    }
-
-    float buffer = GetEntPropFloat(client, Prop_Send, "m_healthBuffer");
-    float bufferTime = GetEntPropFloat(client, Prop_Send, "m_healthBufferTime");
-
-    float temporaryHealth =
-        buffer - ((GetGameTime() - bufferTime) * decayRate);
-
-    /*
-     * This matches the common L4D2 HUD/competitive-plugin convention:
-     * ceil the live buffer and subtract one to avoid displaying the extra
-     * permanent 1 HP as an additional temporary point after a revive.
-     */
-    int health = RoundToCeil(temporaryHealth) - 1;
-
-    return health > 0 ? health : 0;
 }
 
 bool IsBlackWhiteSurvivor(int client)
 {
-    if (client < 1
-        || client > MaxClients
-        || !IsClientInGame(client)
-        || GetClientTeam(client) != 2
-        || !HasEntProp(client, Prop_Send, "m_currentReviveCount"))
-    {
-        return false;
-    }
-
-    ConVar maxIncaps = FindConVar("survivor_max_incapacitated_count");
-    int maxCount = 2;
-
-    if (maxIncaps != null)
-    {
-        maxCount = maxIncaps.IntValue;
-    }
-
-    return GetEntProp(client, Prop_Send, "m_currentReviveCount") >= maxCount;
-}
-
-void PlayRosterSoundToClient(int client)
-{
-    if (!IsHumanClient(client))
-    {
-        return;
-    }
-
-    ClientCommand(
-        client,
-        "play \"%s\"",
-        SOUND_CHAT_MESSAGE_PLAY
-    );
+    return client >= 1 && client <= MaxClients && IsClientInGame(client)
+        && IsPlayerAlive(client) && GetClientTeam(client) == 2
+        && L4D_IsPlayerOnThirdStrike(client);
 }
 
 int GetClientPingMilliseconds(int client)

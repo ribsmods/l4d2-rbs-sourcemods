@@ -23,7 +23,7 @@
 #include <multicolors>
 #include <sourcescramble>
 
-#define PLUGIN_VERSION "1.17.36"
+#define PLUGIN_VERSION "1.17.38"
 
 #define TEAM_SURVIVOR 2
 
@@ -345,9 +345,35 @@ void Event_PlayerIncapacitated(Event event, const char[] name, bool dontBroadcas
 
     if (!IsFakeClient(client))
     {
-        PrintIncapHelp(client);
-        PrintIncapSelfReviveProgress(client);
+        // The incap event can fire just before Charger/other domination
+        // sendprops are updated. Defer the prompt briefly, then validate the
+        // state again so a pummelled Survivor never sees the self-revive hint.
+        CreateTimer(
+            0.10,
+            Timer_ShowIncapPrompts,
+            GetClientUserId(client),
+            TIMER_FLAG_NO_MAPCHANGE
+        );
     }
+}
+
+public Action Timer_ShowIncapPrompts(Handle timer, any userId)
+{
+    int client = GetClientOfUserId(userId);
+    if (client <= 0
+        || !IsAliveSurvivor(client)
+        || IsFakeClient(client)
+        || !IsIncapacitatedSurvivor(client)
+        || IsLedgeHanging(client)
+        || IsSurvivorDominated(client)
+        || g_fIncapStartedAt[client] <= 0.0)
+    {
+        return Plugin_Stop;
+    }
+
+    PrintIncapHelp(client);
+    PrintIncapSelfReviveProgress(client);
+    return Plugin_Stop;
 }
 
 void Event_PlayerLedgeGrab(Event event, const char[] name, bool dontBroadcast)
@@ -2255,10 +2281,35 @@ void PrintLedgeSelfReviveProgress(int client)
 }
 
 
+bool IsSurvivorDominated(int client)
+{
+    if (client <= 0 || client > MaxClients || !IsClientInGame(client))
+    {
+        return false;
+    }
+
+    if (GetFeatureStatus(FeatureType_Native, "L4D2_GetSpecialInfectedDominatingMe") == FeatureStatus_Available)
+    {
+        if (L4D2_GetSpecialInfectedDominatingMe(client) > 0)
+        {
+            return true;
+        }
+    }
+
+    return GetDominatingInfectedFromSendProps(client) > 0;
+}
+
 void BeginIncapSelfReviveState(int client)
 {
     if (!IsAliveSurvivor(client))
     {
+        return;
+    }
+
+    // Dominated survivors cannot enter the self-revive mash system.
+    if (IsSurvivorDominated(client))
+    {
+        ResetIncapSelfReviveState(client);
         return;
     }
 
@@ -2339,6 +2390,13 @@ void ProcessIncapSelfRevive(int client, int buttons)
         return;
     }
 
+    // Dominated survivors cannot use incap mash while controlled by SI.
+    if (IsSurvivorDominated(client))
+    {
+        ResetIncapSelfReviveState(client);
+        return;
+    }
+
     float now = GetGameTime();
 
     if (IsFakeClient(client))
@@ -2414,7 +2472,14 @@ void ApplyIncapJumpDecay(int client)
 
 void PrintIncapSelfReviveProgress(int client)
 {
-    if (!IsClientInGame(client) || IsFakeClient(client))
+    if (client <= 0
+        || client > MaxClients
+        || !IsClientInGame(client)
+        || IsFakeClient(client)
+        || !IsIncapacitatedSurvivor(client)
+        || IsLedgeHanging(client)
+        || IsSurvivorDominated(client)
+        || g_fIncapStartedAt[client] <= 0.0)
     {
         return;
     }
@@ -2434,7 +2499,11 @@ void PrintIncapHelp(int client)
     if (client <= 0
         || client > MaxClients
         || !IsClientInGame(client)
-        || IsFakeClient(client))
+        || IsFakeClient(client)
+        || !IsIncapacitatedSurvivor(client)
+        || IsLedgeHanging(client)
+        || IsSurvivorDominated(client)
+        || g_fIncapStartedAt[client] <= 0.0)
     {
         return;
     }

@@ -13,34 +13,14 @@
  * 7. Keep player-facing text localized in English, Spanish and Portuguese.
  * 8. Read each client's current SourceMod language whenever a message needs it.
  * 9. Keep the L4D chat color formatting established by l4d2_rbs_announce.
- * 10. This plugin only owns MOTD display, join-group warnings and the situations that trigger them.
- * 11. Do not build or broadcast player rosters here; l4d2_rbs_announce owns roster announcements.
- * 12. Do not register sm_groupcheck here; l4d2_rbs_pdata owns manual group validation.
- * 13. MOTD situations only call RBSPData_IsMember.
- * 14. Do not connect to databases or SteamWorks; all shared player data belongs to l4d2_rbs_pdata.
- * 15. Do not expose natives or register a shared library.
+ * 10. This plugin owns MOTD display, join-group warnings, automatic MOTD situations and the saferoom-exit membership roster.
+ * 11. Do not register sm_groupcheck here; l4d2_rbs_pdata owns manual group validation.
+ * 12. MOTD situations only use RBSPData_IsMember; the saferoom roster may also read pdata rank and points.
+ * 13. Do not connect to databases or SteamWorks; all shared player data belongs to l4d2_rbs_pdata.
+ * 14. Do not expose natives or register a shared library.
  */
 
-// Version 1.19 - Deduplicate repeated direct-Boomer vomit callbacks so one spray opens the MOTD and plays the cat laugh only once.
-// Version 1.18 - Make every automatic MOTD trigger play the cat laugh, keep only Charger carry, and ignore Boomer explosion bile.
-// Version 1.17 - Trigger the MOTD and cat laugh when a Survivor is covered in Boomer bile via Left 4 DHooks.
-// Version 1.20 - Remove plugin-controlled FastDL cvar configuration; FastDL is managed by server config.
-// Version 1.15 - Download the cat laugh from FastDL only and play the downloaded MP3 client-side.
-// Version 1.14 - Move the custom cat laugh into the dedicated sound/rbs/ namespace.
-// Version 1.13 - Add localized in-chat sound debug messages to !motdtest.
-// Version 1.20 - FastDL configuration moved entirely to server/Sourcemod config.
-// Version 1.11 - Add client-side cat-laugh download/playback for Special Infected victims and !motdtest.
-// Version 1.10 - Move the saferoom membership roster to l4d2_rbs_announce and keep MOTD display-only.
-// Version 1.09 - Remove all shared player-data ownership and depend exclusively on l4d2_rbs_pdata.
-// Version 1.08 - Move sm_groupcheck ownership and manual group validation to l4d2_rbs_pdata.
-// Version 1.07 - Restored per-round saferoom exit detection using movement outside the checkpoint.
-// Version 1.06 - Replaced the member status label with pdata points in saferoom roster rows.
-// Version 1.05 - Fixed new-declaration syntax for the roster sorting array parameter.
-// Version 1.04 - Put non-members on one roster line and corrected conditional phrase order.
-// Version 1.03 - Reworked the saferoom output into an announce-style membership roster.
-// Version 1.02 - Moved shared membership-table ownership to l4d2_rbs_pdata.
-// Version 1.01 - Added the localized saferoom group roster, group validation and MOTD opening.
-// Version 1.00 - Split MOTD behavior from the old group-check provider.
+// Version 1.20 - Move the saferoom-exit roster back into MOTD without opening the MOTD there, and trigger MOTD for the survivor who first startles the Witch.
 
 #include <sourcemod>
 #include <sdktools>
@@ -48,7 +28,7 @@
 #include <multicolors>
 #include <l4d2_rbs_pdata>
 
-#define PLUGIN_VERSION "1.19"
+#define PLUGIN_VERSION "1.20"
 
 #define GROUP_HINT_INTERVAL 180.0
 #define AFK_MOTD_RETRY_INTERVAL 0.10
@@ -56,6 +36,8 @@
 #define BOOMER_MOTD_DEDUPE_WINDOW 2.0
 
 #define MAX_LOG_MESSAGE 1024
+#define MAX_ROSTER_MESSAGE 192
+#define PLAYER_LIST_SEPARATOR_LENGTH 78
 
 #define RBS_MOTD_LOG_FILE "logs/l4d2_rbs_motd.log"
 #define GROUP_URL "https://steamcommunity.com/groups/ribserver"
@@ -69,6 +51,28 @@ enum MotdLanguage
     Language_Portuguese,
     Language_Spanish,
     Language_Count
+};
+
+
+char g_sSaferoomRosterNonMembersLabel[Language_Count][64] =
+{
+    "Not members:",
+    "Não membros:",
+    "No miembros:"
+};
+
+char g_sSaferoomRosterThanks[Language_Count][160] =
+{
+    "\x05[RBS MOTD]\x01 \x03Thank you for being a member!\x01",
+    "\x05[RBS MOTD]\x01 \x03Obrigado por ser membro!\x01",
+    "\x05[RBS MOTD]\x01 \x03¡Gracias por ser miembro!\x01"
+};
+
+char g_sSaferoomRosterBenefits[Language_Count][192] =
+{
+    "\x05[RBS MOTD]\x01 Join the group for \x03rank, voting and friendly-fire protection\x01!",
+    "\x05[RBS MOTD]\x01 Entre no grupo para ter \x03rank, votação e proteção contra fogo amigo\x01!",
+    "\x05[RBS MOTD]\x01 Entra al grupo para obtener \x03rango, votación y protección contra fuego amigo\x01!"
 };
 
 public Plugin myinfo =
@@ -147,6 +151,7 @@ public void OnPluginStart()
     HookEvent("door_open", Event_DoorOpen, EventHookMode_Post);
 
     HookEvent("player_bot_replace", Event_PlayerBotReplace, EventHookMode_Post);
+    HookEvent("witch_harasser_set", Event_WitchHarasserSet, EventHookMode_Post);
     HookEvent("lunge_pounce", Event_SpecialVictim, EventHookMode_Post);
     HookEvent("tongue_grab", Event_SpecialVictim, EventHookMode_Post);
     HookEvent("jockey_ride", Event_SpecialVictim, EventHookMode_Post);
@@ -212,7 +217,7 @@ public void OnMapEnd()
 public Action Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 {
     ResetSaferoomRoundState();
-    RbsMotdLog("SAFEROOM", "MOTD saferoom trigger state reset.");
+    RbsMotdLog("SAFEROOM", "Saferoom roster trigger state reset.");
     return Plugin_Continue;
 }
 
@@ -269,9 +274,9 @@ public Action OnPlayerRunCmd(
     RbsMotdLogClient(
         client,
         "SAFEROOM",
-        "First active survivor movement outside the checkpoint detected; showing MOTD to pdata non-members."
+        "First active survivor movement outside the checkpoint detected; broadcasting membership roster without opening MOTD."
     );
-    ShowSaferoomExitMotd();
+    BroadcastSaferoomMembershipRoster();
     return Plugin_Continue;
 }
 
@@ -305,15 +310,277 @@ void ResetSaferoomRoundState()
     g_bLeftSafeAreaOccurred = false;
 }
 
-void ShowSaferoomExitMotd()
+bool IsHumanClient(int client)
 {
-    for (int client = 1; client <= MaxClients; client++)
+    return client > 0
+        && client <= MaxClients
+        && IsClientInGame(client)
+        && !IsFakeClient(client);
+}
+
+void BuildDashSeparator(int length, char[] buffer, int maxlen)
+{
+    if (maxlen <= 0)
     {
-        if (IsClientReadyForMotd(client))
+        return;
+    }
+
+    if (length < 1)
+    {
+        buffer[0] = '\0';
+        return;
+    }
+
+    if (length >= maxlen)
+    {
+        length = maxlen - 1;
+    }
+
+    for (int index = 0; index < length; index++)
+    {
+        buffer[index] = '-';
+    }
+
+    buffer[length] = '\0';
+}
+
+bool RosterPlayerComesBefore(
+    int firstPlayer,
+    bool firstMember,
+    int firstRank,
+    int secondPlayer,
+    bool secondMember,
+    int secondRank)
+{
+    if (firstMember != secondMember)
+    {
+        return firstMember;
+    }
+
+    if (firstMember && firstRank != secondRank)
+    {
+        return firstRank < secondRank;
+    }
+
+    char firstName[MAX_NAME_LENGTH];
+    char secondName[MAX_NAME_LENGTH];
+
+    GetClientName(firstPlayer, firstName, sizeof(firstName));
+    GetClientName(secondPlayer, secondName, sizeof(secondName));
+
+    int nameOrder = strcmp(firstName, secondName, false);
+    if (nameOrder != 0)
+    {
+        return nameOrder < 0;
+    }
+
+    return firstPlayer < secondPlayer;
+}
+
+void GetSafeRosterName(int client, char[] buffer, int maxlen)
+{
+    GetClientName(client, buffer, maxlen);
+
+    int writeAt = 0;
+    for (int readAt = 0; buffer[readAt] != '\0'; readAt++)
+    {
+        int character = buffer[readAt];
+        if (character >= 1 && character <= 16)
         {
-            HandleMotdSituation(client, "left_safe_area");
+            continue;
+        }
+
+        buffer[writeAt++] = buffer[readAt];
+    }
+
+    buffer[writeAt] = '\0';
+
+    ReplaceString(buffer, maxlen, "{", "(");
+    ReplaceString(buffer, maxlen, "}", ")");
+    ReplaceString(buffer, maxlen, "\r", " ");
+    ReplaceString(buffer, maxlen, "\n", " ");
+}
+
+void BroadcastSaferoomMembershipRoster()
+{
+    int players[MAXPLAYERS + 1];
+    bool members[MAXPLAYERS + 1];
+    int ranks[MAXPLAYERS + 1];
+
+    int playerCount = 0;
+    int memberCount = 0;
+    int nonMemberCount = 0;
+
+    for (int player = 1; player <= MaxClients; player++)
+    {
+        if (!IsHumanClient(player))
+        {
+            continue;
+        }
+
+        players[playerCount] = player;
+        members[playerCount] = RBSPData_IsMember(player);
+        ranks[playerCount] = members[playerCount]
+            ? RBSPData_GetRank(player)
+            : RBS_PDATA_RANK_UNAVAILABLE;
+
+        if (members[playerCount])
+        {
+            memberCount++;
+        }
+        else
+        {
+            nonMemberCount++;
+        }
+
+        playerCount++;
+    }
+
+    for (int first = 0; first < playerCount - 1; first++)
+    {
+        for (int second = first + 1; second < playerCount; second++)
+        {
+            if (!RosterPlayerComesBefore(
+                    players[second],
+                    members[second],
+                    ranks[second],
+                    players[first],
+                    members[first],
+                    ranks[first]))
+            {
+                continue;
+            }
+
+            int playerSwap = players[first];
+            players[first] = players[second];
+            players[second] = playerSwap;
+
+            bool memberSwap = members[first];
+            members[first] = members[second];
+            members[second] = memberSwap;
+
+            int rankSwap = ranks[first];
+            ranks[first] = ranks[second];
+            ranks[second] = rankSwap;
         }
     }
+
+    char separator[MAX_ROSTER_MESSAGE];
+    BuildDashSeparator(
+        PLAYER_LIST_SEPARATOR_LENGTH,
+        separator,
+        sizeof(separator)
+    );
+
+    for (int recipient = 1; recipient <= MaxClients; recipient++)
+    {
+        if (!IsHumanClient(recipient))
+        {
+            continue;
+        }
+
+        MotdLanguage language = GetMotdLanguage(recipient);
+
+        if (memberCount > 0)
+        {
+            CPrintToChat(
+                recipient,
+                "%s",
+                g_sSaferoomRosterThanks[language]
+            );
+        }
+
+        CPrintToChat(recipient, "\x05%s\x01", separator);
+
+        int firstNonMember = 0;
+        int listedNonMembers = 0;
+        char nonMemberLine[1024];
+
+        FormatEx(
+            nonMemberLine,
+            sizeof(nonMemberLine),
+            "\x01%s ",
+            g_sSaferoomRosterNonMembersLabel[language]
+        );
+
+        for (int index = 0; index < playerCount; index++)
+        {
+            int player = players[index];
+
+            if (members[index])
+            {
+                int points = RBSPData_GetPoints(player);
+
+                if (ranks[index] != RBS_PDATA_RANK_UNAVAILABLE)
+                {
+                    CPrintToChatEx(
+                        recipient,
+                        player,
+                        "\x04#%d\x01 {teamcolor}%N {default}(\x05%dpts\x01)",
+                        ranks[index],
+                        player,
+                        points
+                    );
+                }
+                else
+                {
+                    CPrintToChatEx(
+                        recipient,
+                        player,
+                        "{teamcolor}%N {default}(\x05%dpts\x01)",
+                        player,
+                        points
+                    );
+                }
+
+                continue;
+            }
+
+            if (firstNonMember == 0)
+            {
+                firstNonMember = player;
+            }
+
+            char safeName[MAX_NAME_LENGTH];
+            GetSafeRosterName(player, safeName, sizeof(safeName));
+
+            char namePart[MAX_NAME_LENGTH + 32];
+            FormatEx(
+                namePart,
+                sizeof(namePart),
+                "%s{teamcolor}%s{default}",
+                listedNonMembers > 0 ? " " : "",
+                safeName
+            );
+
+            StrCat(nonMemberLine, sizeof(nonMemberLine), namePart);
+            listedNonMembers++;
+        }
+
+        if (firstNonMember > 0)
+        {
+            CPrintToChatEx(recipient, firstNonMember, "%s", nonMemberLine);
+        }
+
+        CPrintToChat(recipient, "\x05%s\x01", separator);
+
+        if (nonMemberCount > 0)
+        {
+            CPrintToChat(
+                recipient,
+                "%s",
+                g_sSaferoomRosterBenefits[language]
+            );
+        }
+    }
+
+    RbsMotdLog(
+        "SAFEROOM_ROSTER",
+        "Broadcast membership roster: players=%d members=%d non_members=%d.",
+        playerCount,
+        memberCount,
+        nonMemberCount
+    );
 }
 
 
@@ -365,6 +632,30 @@ public Action Timer_OpenMotdAfterAfk(Handle timer, any data)
         return Plugin_Stop;
     }
 
+    return Plugin_Continue;
+}
+
+public Action Event_WitchHarasserSet(Event event, const char[] name, bool dontBroadcast)
+{
+    if (!event.GetBool("first"))
+    {
+        return Plugin_Continue;
+    }
+
+    int client = GetClientOfUserId(event.GetInt("userid"));
+
+    if (!IsClientReadyForMotd(client) || GetClientTeam(client) != 2)
+    {
+        return Plugin_Continue;
+    }
+
+    RbsMotdLogClient(
+        client,
+        "MOTD_TRIGGER",
+        "First survivor to startle the Witch."
+    );
+
+    HandleMotdSituation(client, "witch_startled");
     return Plugin_Continue;
 }
 

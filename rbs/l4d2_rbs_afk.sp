@@ -9,15 +9,27 @@
  * 3. Do not compile the plugin when preparing a source update.
  * 4. Do not add plugin ConVars, including a version ConVar.
  * 5. This plugin supports Left 4 Dead 2 only.
- * 6. !afk, !a, !idle and !away move an active Survivor directly to Spectator using the proven manual-AFK path, mark the human AFK, unlink any temporary idle-bot association, and start the 5-second return lock. The engine's real go_away_from_keyboard/automatic idle path remains native when multiple humans are present; if the idling human is the only real human in-game, convert that human to a real Spectator after player_bot_replace so its Survivor bot becomes available to other players.
- * 7. Tell spectators to press Y and type !join. !join and !j may only take over an existing Survivor bot and must never create one. !join never changes the caller to Spectator/AFK first; it may run only from an actual spectator or a human already in native idle state. Active players are told to go AFK first.
+ * 6. !afk, !a, !idle and !away move an active Survivor directly to Spectator using the proven manual-AFK path, mark the human AFK, unlink any temporary idle-bot association, and clear any old takeover countdown state. The engine's real go_away_from_keyboard/automatic idle path remains native when multiple humans are present; if the idling human is the only real human in-game, convert that human to a real Spectator after player_bot_replace so its Survivor bot becomes available to other players.
+ * 7. Print a localized death-specific reminder telling a dead human Survivor to use !afk then !join to switch Survivor, and a separate localized Spectator-entry reminder telling Spectators to use !join. A death reminder suppresses the Spectator-entry reminder for 30 seconds so going AFK immediately after death does not duplicate instructions. Never repeat either reminder on a timer. !join and !j may only take over an existing Survivor bot and must never create one. !join never changes the caller to Spectator/AFK first; it may run only from an actual spectator or a human already in native idle state. Active players are told to go AFK first.
  * 8. Localize player-facing AFK and join instructions in English, Spanish and Brazilian Portuguese.
  * 9. sb_all_bot_game follows explicit human AFK state, not team membership: set it to 0 when at least one real human in-game is active, and set it to 1 when real humans are present but all are AFK. !afk/!idle/!away mark that human AFK directly; native go_away_from_keyboard and automatic inactivity are confirmed by player_bot_replace; bot_player_replace and a successful !join mark that human active again. Re-evaluate immediately on those transitions and on connection/map/round state changes so the live value cannot become stale. When the last real human disconnects, explicitly set sb_all_bot_game to 1 and reset the already-running empty-room heartbeat recovery counter; disconnects while other humans remain only refresh normal AFK state. If player_death leaves no alive non-AFK human Survivor, latch sb_all_bot_game to 1 for the rest of that round so surviving bots can keep the game alive; round_start clears only that death latch and then applies the normal AFK state without an artificial off/on toggle. Maintain at most one global repeating 60-second empty-room heartbeat. It runs only when there are no real humans and sb_all_bot_game is already 1; any human presence stops it immediately. Away from the default map it counts the empty heartbeat; after three consecutive empty checks, change to the default map. Empty recovery is a two-stage three-strike sequence. Stage 1: while empty away from the default map, leave sb_all_bot_game unchanged for three consecutive one-minute checks, then change to the default map and reset the strike count. Stage 2: once the default map loads, start a fresh three-check empty streak while leaving sb_all_bot_game unchanged; only after the third default-map empty heartbeat may hibernation begin: first set sv_allow_lobby_connect_only to 1, then set sb_all_bot_game to 0. After that confirmation, stop the heartbeat and allow normal server hibernation. Any real human presence clears the hibernation confirmation, so the next empty period must earn a fresh default-map three-check confirmation. Map transitions recreate the heartbeat cleanly. !unreserve always clears the lobby reservation manually. One global repeating 60-second reservation timer checks sv_hosting_lobby, and only clears the reservation with sv_cookie 0 when exactly four real in-game humans are present and the configured human-player limit is greater than four; a full four-slot server therefore does nothing. Do not automatically re-reserve, and do not manage sv_lobby_cookie or sv_hibernate_when_empty. sv_allow_lobby_connect_only is 1 on map start; once per map, the first real human connection arms a 30-second fallback that sets it to 0, while humans carried across a map transition arm that fallback on their first spawn in the new map; player_left_start_area or the starting checkpoint door opening sets it to 0 immediately; map_transition or finale_vehicle_leaving sets it back to 1; existing empty-room heartbeat handling remains unchanged.
  * 10. Unnamed !join tries the available Survivor bot currently being spectated, then the previous AFK bot if it is still alive, then every available Survivor bot ordered standing -> incapacitated/ledge-hanging -> dead. Keep trying after takeover failures until the list is exhausted.
  * 11. !join Character tries that exact available Survivor model first regardless of alive/dead state. If it is unavailable or takeover fails, use the same unnamed !join order. Earlier failed bots may be retried naturally when they appear again later in that order.
- * 12. Manual !afk/!a/!idle/!away and every confirmed native idle transition start a 5-second AFK return lock. Nothing is displayed merely because the player went AFK; only a blocked !join/!j, jointeam or native bot takeover attempt starts a localized hint/sound countdown. Native automatic idle itself is left untouched.
+ * 12. Entering manual or native AFK/idle never starts or pre-consumes a return countdown. It only clears stale takeover countdown/request state. The full 3-second countdown begins at the first valid attempt to leave AFK or take over a Survivor: !join/!j, Survivor jointeam, or a native bot takeover request. Show a localized hint and sound at each second (Joining in 3..., Joining in 2..., Joining in 1...), store the takeover request, and execute it automatically when that fresh countdown expires without a final ready hint. Additional takeover attempts while the countdown is already active do not restart it. Invalid/non-takeover !join cases report immediately in chat and do not start the countdown. Native automatic idle itself is left untouched.
+ * 13. Never teleport Survivor bots or track Survivor positions for teleportation.
  */
 
+// Version 2.02 - Restore localized hints and sound at every second of the three-second takeover countdown.
+// Version 2.01 - Increase the takeover delay to three seconds; keep teleportation removed.
+// Version 2.00 - Remove all AFK bot teleport and position tracking code; use a single one-second takeover timer with no extra join delay.
+// Version 1.99 - Start the full 5-second takeover countdown only when a valid leave-AFK/takeover action is attempted; time spent idle no longer consumes the countdown.
+// Version 1.98 - Simplify the takeover countdown hints to "Joining in 5..." through "Joining in 1..." and execute the stored takeover immediately when the countdown expires; remove the obsolete "You can join now" hint.
+// Version 1.97 - Remove unused HasAvailableAliveBotForClient helper left behind by earlier join-flow changes; no behavior change.
+// Version 1.96 - Split death and Spectator-entry reminders; death tells the player to !afk then !join to switch Survivor and suppresses the Spectator-entry reminder for 30 seconds.
+// Version 1.95 - Restore a one-shot localized !join reminder when a human Survivor dies or actually enters Spectator; no repeating reminder timer.
+// Version 1.94 - Remove spectator/join reminder chat entirely. Valid takeover actions use only the hint/sound countdown and execute automatically at ready; chat remains only for invalid/non-takeover results or actual takeover failures.
+// Version 1.93 - Every valid takeover request now owns the AFK return-lock hint countdown and executes automatically at ready; expired locks are re-armed so valid takeovers never skip the hint, while invalid/non-takeover !join cases still report immediately in chat.
+// Version 1.92 - Remove the periodic stranded/rusher Survivor-bot teleport watchdog; keep only the delayed AFK replacement-bot teleport.
 // Version 1.91 - Remove obsolete default-empty hibernation flag; heartbeat no longer needs it.
 // Version 1.90 - Fix SourcePawn compile errors caused by adjacent string literals in LogMessage calls.
 // Version 1.89 - Restore the old reliable heartbeat watchdog pattern: lifecycle hooks freely call EnsureEmptyServerRestoreTimer(), while the timer callback still does nothing whenever humans are present.
@@ -34,7 +46,7 @@
 #include <sdktools>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION "1.91"
+#define PLUGIN_VERSION "2.02"
 
 #define TEAM_SPECTATOR 1
 #define TEAM_SURVIVOR 2
@@ -42,25 +54,12 @@
 #define IDLE_CHAT_TOKEN "#L4D_idle_spectator"
 #define AFK_RETURN_LOCK_SOUND "buttons/blip1.wav"
 
-#define AFK_RETURN_LOCK_SECONDS 5.0
+#define AFK_RETURN_LOCK_SECONDS 3.0
+#define DEATH_SPECTATOR_REMINDER_COOLDOWN 30.0
 #define MANUAL_AFK_UNLINK_INTERVAL 0.10
 #define MANUAL_AFK_UNLINK_WINDOW 2.0
 #define CHARACTER_NAME_LENGTH 16
 #define JOIN_TARGET_LENGTH 32
-#define JOIN_HINT_INTERVAL 15.0
-#define AFK_BOT_TELEPORT_DELAY 5.0
-#define STRANDED_BOT_CHECK_INTERVAL 10.0
-#define STRANDED_BOT_DISTANCE 1200.0
-#define SURVIVOR_POSITION_SAMPLE_INTERVAL 1.0
-#define SURVIVOR_POSITION_HISTORY_SIZE 10
-#define TELEPORT_GROUND_TRACE_UP 24.0
-#define TELEPORT_GROUND_TRACE_DOWN 64.0
-#define TELEPORT_MAX_GROUND_DROP 48.0
-#define TELEPORT_MAX_GROUND_VARIATION 24.0
-#define TELEPORT_MIN_GROUND_NORMAL_Z 0.65
-#define TELEPORT_FALLBACK_RING_COUNT 3
-#define TELEPORT_FALLBACK_DIRECTIONS 8
-#define SURVIVOR_CLUSTER_RADIUS 600.0
 #define MELEE_SCRIPT_LENGTH 64
 #define AFK_MELEE_RESTORE_DELAY 0.3
 #define EMPTY_SERVER_HEARTBEAT_INTERVAL 60.0
@@ -109,41 +108,19 @@ bool g_bHadAllBotGame = false;
 bool g_bLastActiveSurvivorDeathOverride = false;
 bool g_bHumanConnected[MAXPLAYERS + 1];
 bool g_bHumanAfk[MAXPLAYERS + 1];
-float g_fAfkReturnUnlockAt[MAXPLAYERS + 1];
-bool g_bAfkReturnCountdownActive[MAXPLAYERS + 1];
+Handle g_hAfkReturnTimer[MAXPLAYERS + 1];
+int g_iAfkReturnSeconds[MAXPLAYERS + 1];
 bool g_bManualAfkUnlinkTimerActive[MAXPLAYERS + 1];
 float g_fManualAfkUnlinkUntil[MAXPLAYERS + 1];
 char g_sAfkMelee[MAXPLAYERS + 1][MELEE_SCRIPT_LENGTH];
 int g_iAfkMeleeRef[MAXPLAYERS + 1];
 int g_iLastAfkBotUserId[MAXPLAYERS + 1];
 int g_iPendingJoinBotUserId[MAXPLAYERS + 1];
-bool g_bJoinQueued[MAXPLAYERS + 1];
+bool g_bPendingJoinAfterLock[MAXPLAYERS + 1];
+bool g_bExecutingQueuedTakeover[MAXPLAYERS + 1];
 char g_sPendingJoinTarget[MAXPLAYERS + 1][JOIN_TARGET_LENGTH];
 float g_fKeepDeadUntil[MAXPLAYERS + 1];
-float g_fSurvivorPositionHistory[MAXPLAYERS + 1][SURVIVOR_POSITION_HISTORY_SIZE][3];
-int g_iSurvivorPositionCount[MAXPLAYERS + 1];
-int g_iSurvivorPositionNext[MAXPLAYERS + 1];
-
-char g_sMovedToSpectatorMessage[RbsLanguage_Count][128] =
-{
-    "\x05[RBS AFK] \x01You are now a spectator.",
-    "\x05[RBS AFK] \x01Ahora estás en modo espectador.",
-    "\x05[RBS AFK] \x01Agora você está como espectador."
-};
-
-char g_sBotAvailableMessage[RbsLanguage_Count][128] =
-{
-    "\x05[RBS AFK] \x01A survivor bot is available.",
-    "\x05[RBS AFK] \x01Hay un bot superviviente disponible.",
-    "\x05[RBS AFK] \x01Há um bot sobrevivente disponível."
-};
-
-char g_sJoinCommandMessage[RbsLanguage_Count][160] =
-{
-    "\x05[RBS AFK] \x01Press Y and type \x04!join\x01 to enter the game.",
-    "\x05[RBS AFK] \x01Pulsa Y y escribe \x04!join\x01 para entrar en la partida.",
-    "\x05[RBS AFK] \x01Pressione Y e digite \x04!join\x01 para entrar no jogo."
-};
+float g_fSuppressSpectatorReminderUntil[MAXPLAYERS + 1];
 
 char g_sNoBotMessage[RbsLanguage_Count][192] =
 {
@@ -176,16 +153,23 @@ char g_sTakeoverFailedMessage[RbsLanguage_Count][128] =
 
 char g_sReturnLockedHint[RbsLanguage_Count][128] =
 {
-    "You can join in %d second(s).",
-    "Puedes entrar en %d segundo(s).",
-    "Você pode entrar em %d segundo(s)."
+    "Joining in %d...",
+    "Entrando en %d...",
+    "Entrando em %d..."
 };
 
-char g_sReturnReadyHint[RbsLanguage_Count][96] =
+char g_sDeathJoinReminderMessage[RbsLanguage_Count][192] =
 {
-    "You can join now.",
-    "Ya puedes entrar.",
-    "Você já pode entrar."
+    "\x05[RBS AFK] \x01You died. Type \x04!afk\x01, then \x04!join\x01 to switch Survivor.",
+    "\x05[RBS AFK] \x01Moriste. Escribe \x04!afk\x01 y luego \x04!join\x01 para cambiar de superviviente.",
+    "\x05[RBS AFK] \x01Você morreu. Digite \x04!afk\x01 e depois \x04!join\x01 para trocar de Sobrevivente."
+};
+
+char g_sSpectatorJoinReminderMessage[RbsLanguage_Count][160] =
+{
+    "\x05[RBS AFK] \x01You are a spectator. Type \x04!join\x01 to enter the game.",
+    "\x05[RBS AFK] \x01Estás como espectador. Escribe \x04!join\x01 para entrar en la partida.",
+    "\x05[RBS AFK] \x01Você está como espectador. Digite \x04!join\x01 para entrar no jogo."
 };
 
 
@@ -198,8 +182,6 @@ char g_sGoAfkFirstMessage[RbsLanguage_Count][160] =
 
 public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errMax)
 {
-    MarkNativeAsOptional("L4D2_GetSpecialInfectedDominatingMe");
-
     char game[64];
     GetGameFolderName(game, sizeof(game));
 
@@ -259,7 +241,7 @@ public void OnPluginStart()
     HookEvent("player_bot_replace", Event_PlayerBotReplace);
     HookEvent("bot_player_replace", Event_BotPlayerReplace);
     HookEvent("player_death", Event_PlayerDeathPre, EventHookMode_Pre);
-    HookEvent("player_death", Event_PlayerDeath);
+    HookEvent("player_team", Event_PlayerTeam, EventHookMode_Post);
     HookEvent("round_start", Event_RoundStart, EventHookMode_PostNoCopy);
     HookEvent("player_spawn", Event_PlayerSpawn, EventHookMode_Post);
     HookEvent("round_end", Event_RoundEnd, EventHookMode_PostNoCopy);
@@ -268,17 +250,10 @@ public void OnPluginStart()
     HookEvent("map_transition", Event_MapTransition, EventHookMode_PostNoCopy);
     HookEvent("finale_vehicle_leaving", Event_FinaleVehicleLeaving, EventHookMode_PostNoCopy);
 
-    CreateTimer(JOIN_HINT_INTERVAL, Timer_JoinHints, _, TIMER_REPEAT);
-
-    ClearAllSurvivorPositionHistory();
-    RecordSurvivorPositions();
-    CreateTimer(
-        SURVIVOR_POSITION_SAMPLE_INTERVAL,
-        Timer_RecordSurvivorPositions,
-        _,
-        TIMER_REPEAT
-    );
-    CreateTimer(STRANDED_BOT_CHECK_INTERVAL, Timer_CheckStrandedSurvivorBots, _, TIMER_REPEAT);
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        g_fSuppressSpectatorReminderUntil[client] = 0.0;
+    }
     CreateTimer(LOBBY_UNRESERVE_CHECK_INTERVAL, Timer_UnreserveLobby, _, TIMER_REPEAT);
 
     // AFK state controls all-bot play while humans are present.
@@ -302,8 +277,6 @@ public void OnMapStart()
     // player is still loading. A fresh connection arms it from OnClientConnected
     // / OnClientPutInServer; carried players arm it on their first spawn here.
 
-    ClearAllSurvivorPositionHistory();
-
     // A map change cannot inherit the previous round's last-survivor-death
     // protection. The upcoming round_start will perform the same reset again.
     g_bLastActiveSurvivorDeathOverride = false;
@@ -317,6 +290,11 @@ public void OnMapStart()
 
 public void OnMapEnd()
 {
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        ResetAfkReturnCountdownState(client);
+    }
+
     // TIMER_FLAG_NO_MAPCHANGE also prevents carrying these timers across maps,
     // but explicitly clearing our handles avoids stale non-null references.
     StopFirstHumanLobbyUnlockTimer();
@@ -472,8 +450,8 @@ public Action Command_GoAwayFromKeyboard(int client, const char[] command, int a
 {
     /*
      * Never block the player's real Take a Break / go_away_from_keyboard
-     * command. We only observe it to preserve melee state. The return lock
-     * starts later from player_bot_replace after idle has actually succeeded.
+     * command. We only observe it to preserve melee state. Entering idle does
+     * not start a return timer; a later valid return attempt starts the three-second delay.
      */
     if (IsHumanInGame(client) && GetClientTeam(client) == TEAM_SURVIVOR)
     {
@@ -485,7 +463,7 @@ public Action Command_GoAwayFromKeyboard(int client, const char[] command, int a
 
 public Action Command_JoinTeam(int client, const char[] command, int argc)
 {
-    if (!IsHumanInGame(client) || !IsAfkReturnLocked(client))
+    if (!IsHumanInGame(client))
     {
         return Plugin_Continue;
     }
@@ -496,117 +474,143 @@ public Action Command_JoinTeam(int client, const char[] command, int argc)
         GetCmdArg(1, teamArg, sizeof(teamArg));
     }
 
-    /*
-     * Only block attempts to enter a playing team. Spectator requests remain
-     * harmless and are allowed through.
-     */
-    if (argc == 0 || StringToInt(teamArg) != TEAM_SPECTATOR)
-    {
-        StartAfkReturnLockCountdown(client);
-        return Plugin_Handled;
-    }
+    int requestedTeam = argc > 0 ? StringToInt(teamArg) : TEAM_SURVIVOR;
 
-    return Plugin_Continue;
-}
-
-public Action L4D_OnTakeOverBot(int client)
-{
-    if (!IsHumanInGame(client) || !IsAfkReturnLocked(client))
+    // Spectator requests are harmless and remain native. Only intercept a
+    // Survivor join while the caller is actually Spectator/native-idle.
+    if (requestedTeam == TEAM_SPECTATOR)
     {
         return Plugin_Continue;
     }
 
-    StartAfkReturnLockCountdown(client);
+    if (requestedTeam != TEAM_SURVIVOR
+        || (GetClientTeam(client) != TEAM_SPECTATOR && !L4D_IsPlayerIdle(client)))
+    {
+        return Plugin_Continue;
+    }
+
+    if (PrepareDefaultPendingJoin(client))
+    {
+        StartAfkReturnLockCountdown(client);
+    }
+    else if (ShouldPrintAfkChat())
+    {
+        PrintToChat(client, g_sNoBotMessage[GetRbsLanguage(client)]);
+    }
+
+    return Plugin_Handled;
+}
+
+public Action L4D_OnTakeOverBot(int client)
+{
+    if (!IsHumanInGame(client))
+    {
+        return Plugin_Continue;
+    }
+
+    // The countdown has already completed for the plugin's own queued SDK
+    // takeover, so do not feed it back into another countdown.
+    if (g_bExecutingQueuedTakeover[client])
+    {
+        return Plugin_Continue;
+    }
+
+    if (GetClientTeam(client) != TEAM_SPECTATOR && !L4D_IsPlayerIdle(client))
+    {
+        return Plugin_Continue;
+    }
+
+    if (PrepareDefaultPendingJoin(client))
+    {
+        StartAfkReturnLockCountdown(client);
+    }
+    else if (ShouldPrintAfkChat())
+    {
+        PrintToChat(client, g_sNoBotMessage[GetRbsLanguage(client)]);
+    }
+
     return Plugin_Handled;
 }
 
 
-void StartAfkReturnLock(int client)
+void CancelAfkReturnTimer(int client)
 {
-    if (client < 1 || client > MaxClients || !IsHumanInGame(client))
+    if (g_hAfkReturnTimer[client] != null)
+    {
+        delete g_hAfkReturnTimer[client];
+    }
+
+    g_iAfkReturnSeconds[client] = 0;
+}
+
+void ResetAfkReturnCountdownState(int client)
+{
+    if (client < 1 || client > MaxClients)
     {
         return;
     }
 
-    g_fAfkReturnUnlockAt[client] = GetGameTime() + AFK_RETURN_LOCK_SECONDS;
-    g_bAfkReturnCountdownActive[client] = false;
-}
-
-bool IsAfkReturnLocked(int client)
-{
-    if (client < 1 || client > MaxClients || !IsHumanInGame(client))
-    {
-        return false;
-    }
-
-    return GetGameTime() < g_fAfkReturnUnlockAt[client];
+    // Entering AFK/idle never starts or consumes the return delay.
+    CancelAfkReturnTimer(client);
+    ClearPendingJoinRequest(client);
 }
 
 void StartAfkReturnLockCountdown(int client)
 {
-    if (!IsHumanInGame(client) || !IsAfkReturnLocked(client))
+    if (!IsHumanInGame(client) || g_hAfkReturnTimer[client] != null)
     {
         return;
     }
 
-    // Do not show anything merely because the player went AFK. The countdown
-    // starts only after an actual blocked attempt to return to the game.
-    if (g_bAfkReturnCountdownActive[client])
-    {
-        return;
-    }
-
-    g_bAfkReturnCountdownActive[client] = true;
-    ShowAfkReturnLockHint(client);
-
-    CreateTimer(
+    // One repeating timer owns the full countdown. Show 3 immediately,
+    // then 2 and 1 on successive ticks; further requests do not restart it.
+    g_iAfkReturnSeconds[client] = RoundToCeil(AFK_RETURN_LOCK_SECONDS);
+    g_hAfkReturnTimer[client] = CreateTimer(
         1.0,
         Timer_AfkReturnLockCountdown,
         GetClientUserId(client),
         TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE
     );
+    ShowAfkReturnLockHint(client, g_iAfkReturnSeconds[client]);
 }
 
 public Action Timer_AfkReturnLockCountdown(Handle timer, any userId)
 {
     int client = GetClientOfUserId(userId);
-
-    if (client == 0 || !IsHumanInGame(client))
+    if (client == 0 || g_hAfkReturnTimer[client] != timer)
     {
         return Plugin_Stop;
     }
 
-    if (!IsAfkReturnLocked(client))
+    if (!IsHumanInGame(client) || !g_bPendingJoinAfterLock[client])
     {
-        g_bAfkReturnCountdownActive[client] = false;
-
-        PrintHintText(
-            client,
-            "%s",
-            g_sReturnReadyHint[GetRbsLanguage(client)]
-        );
-
+        g_hAfkReturnTimer[client] = null;
+        g_iAfkReturnSeconds[client] = 0;
+        ClearPendingJoinRequest(client);
         return Plugin_Stop;
     }
 
-    ShowAfkReturnLockHint(client);
-    return Plugin_Continue;
+    g_iAfkReturnSeconds[client]--;
+    if (g_iAfkReturnSeconds[client] > 0)
+    {
+        ShowAfkReturnLockHint(client, g_iAfkReturnSeconds[client]);
+        return Plugin_Continue;
+    }
+
+    // Clear the handle before takeover: bot_player_replace can reset state
+    // synchronously during the SDK call. Do not delete the executing timer.
+    // At zero, take over immediately without another hint or sound.
+    g_hAfkReturnTimer[client] = null;
+    g_iAfkReturnSeconds[client] = 0;
+    AttemptJoin(client);
+    return Plugin_Stop;
 }
 
-void ShowAfkReturnLockHint(int client)
+void ShowAfkReturnLockHint(int client, int seconds)
 {
-    if (!IsHumanInGame(client) || !IsAfkReturnLocked(client))
+    if (!IsHumanInGame(client))
     {
         return;
-    }
-
-    int seconds = RoundToCeil(
-        g_fAfkReturnUnlockAt[client] - GetGameTime()
-    );
-
-    if (seconds < 1)
-    {
-        seconds = 1;
     }
 
     PrintHintText(
@@ -658,7 +662,7 @@ public Action Command_ManualAfk(int client, int args)
 
     ChangeClientTeam(client, TEAM_SPECTATOR);
     SetHumanAfkState(client, true);
-    StartAfkReturnLock(client);
+    ResetAfkReturnCountdownState(client);
 
     int linkedBot = FindBotLinkedToHuman(client);
     if (linkedBot != 0)
@@ -669,7 +673,6 @@ public Action Command_ManualAfk(int client, int args)
     ClearBotLinksForHuman(userId, client);
     StartManualAfkUnlinkTimer(client);
 
-    PrintReturnInstructions(client);
     EnsureEmptyServerRestoreTimer();
 
     return Plugin_Handled;
@@ -776,30 +779,34 @@ bool ShouldPrintAfkChat()
     return !StrEqual(gameMode, "versus", false);
 }
 
-void PrintAvailableJoinInstructions(int client)
+void PrintDeathJoinReminder(int client)
 {
-    if (!ShouldPrintAfkChat())
+    if (!IsHumanInGame(client) || !ShouldPrintAfkChat())
     {
         return;
     }
 
-    int language = GetRbsLanguage(client);
+    PrintToChat(client, g_sDeathJoinReminderMessage[GetRbsLanguage(client)]);
 
-    PrintToChat(client, g_sBotAvailableMessage[language]);
-    PrintToChat(client, g_sJoinCommandMessage[language]);
+    // If the dead player immediately uses !afk, that team change must not
+    // produce a second join reminder right after the death instructions.
+    g_fSuppressSpectatorReminderUntil[client] =
+        GetGameTime() + DEATH_SPECTATOR_REMINDER_COOLDOWN;
 }
 
-void PrintReturnInstructions(int client)
+void PrintSpectatorJoinReminder(int client)
 {
-    if (!ShouldPrintAfkChat())
+    if (!IsHumanInGame(client) || !ShouldPrintAfkChat())
     {
         return;
     }
 
-    int language = GetRbsLanguage(client);
+    if (GetGameTime() < g_fSuppressSpectatorReminderUntil[client])
+    {
+        return;
+    }
 
-    PrintToChat(client, g_sMovedToSpectatorMessage[language]);
-    PrintToChat(client, g_sJoinCommandMessage[language]);
+    PrintToChat(client, g_sSpectatorJoinReminderMessage[GetRbsLanguage(client)]);
 }
 
 void GetSurvivorCharacterName(int client, char[] characterName, int maxLength)
@@ -863,50 +870,96 @@ public Action Command_Join(int client, int args)
         return Plugin_Handled;
     }
 
-    if (IsAfkReturnLocked(client))
+    char requestedTarget[JOIN_TARGET_LENGTH];
+    requestedTarget[0] = '\0';
+
+    if (args > 0)
     {
-        StartAfkReturnLockCountdown(client);
+        GetCmdArgString(requestedTarget, sizeof(requestedTarget));
+        StripQuotes(requestedTarget);
+        TrimString(requestedTarget);
+    }
+
+    // Invalid character text is not a takeover request, so report it
+    // immediately without creating or affecting a takeover countdown.
+    if (requestedTarget[0] != '\0'
+        && SurvivorNameToCharacter(requestedTarget) == -1)
+    {
+        if (ShouldPrintAfkChat())
+        {
+            PrintToChat(
+                client,
+                g_sInvalidCharacterMessage[GetRbsLanguage(client)],
+                requestedTarget
+            );
+        }
+
         return Plugin_Handled;
     }
 
-    g_iPendingJoinBotUserId[client] = 0;
-    g_sPendingJoinTarget[client][0] = '\0';
-    if (args > 0)
+    // No existing Survivor bot means there is no takeover to queue. Keep this
+    // as an immediate chat result and do not start a misleading countdown.
+    if (!HasAvailableBotForClient(client))
     {
-        GetCmdArgString(g_sPendingJoinTarget[client], JOIN_TARGET_LENGTH);
-        StripQuotes(g_sPendingJoinTarget[client]);
-        TrimString(g_sPendingJoinTarget[client]);
+        if (ShouldPrintAfkChat())
+        {
+            PrintToChat(client, g_sNoBotMessage[GetRbsLanguage(client)]);
+        }
+
+        return Plugin_Handled;
     }
 
-    int spectated = FindSpectatedAvailableBot(client);
-    g_iPendingJoinBotUserId[client] = spectated != 0 ? GetClientUserId(spectated) : 0;
-
-    QueueJoinAttempt(client);
+    StorePendingJoinRequest(client, requestedTarget);
+    g_bPendingJoinAfterLock[client] = true;
+    StartAfkReturnLockCountdown(client);
     return Plugin_Handled;
 }
 
-void QueueJoinAttempt(int client)
+void ClearPendingJoinRequest(int client)
 {
-    if (g_bJoinQueued[client])
+    if (client < 1 || client > MaxClients)
     {
         return;
     }
 
-    g_bJoinQueued[client] = true;
-    CreateTimer(0.1, Timer_AttemptJoin, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
+    g_bPendingJoinAfterLock[client] = false;
+    g_iPendingJoinBotUserId[client] = 0;
+    g_sPendingJoinTarget[client][0] = '\0';
 }
 
-public Action Timer_AttemptJoin(Handle timer, any userId)
+void StorePendingJoinRequest(int client, const char[] requestedTarget)
 {
-    int client = GetClientOfUserId(userId);
-    if (client == 0 || !IsHumanInGame(client))
+    g_iPendingJoinBotUserId[client] = 0;
+    strcopy(
+        g_sPendingJoinTarget[client],
+        JOIN_TARGET_LENGTH,
+        requestedTarget
+    );
+
+    int spectated = FindSpectatedAvailableBot(client);
+    if (spectated != 0)
     {
-        return Plugin_Stop;
+        g_iPendingJoinBotUserId[client] = GetClientUserId(spectated);
+    }
+}
+
+bool PrepareDefaultPendingJoin(int client)
+{
+    if (!IsHumanInGame(client) || !HasAvailableBotForClient(client))
+    {
+        return false;
     }
 
-    g_bJoinQueued[client] = false;
+    StorePendingJoinRequest(client, "");
+    g_bPendingJoinAfterLock[client] = true;
+    return true;
+}
 
-    // Re-check after the short join delay. Never convert an active player
+void AttemptJoin(int client)
+{
+    g_bPendingJoinAfterLock[client] = false;
+
+    // Re-check after the three-second join delay. Never convert an active player
     // to AFK/Spectator as part of !join.
     if (GetClientTeam(client) != TEAM_SPECTATOR && !L4D_IsPlayerIdle(client))
     {
@@ -915,9 +968,8 @@ public Action Timer_AttemptJoin(Handle timer, any userId)
             PrintToChat(client, g_sGoAfkFirstMessage[GetRbsLanguage(client)]);
         }
 
-        g_iPendingJoinBotUserId[client] = 0;
-        g_sPendingJoinTarget[client][0] = '\0';
-        return Plugin_Stop;
+        ClearPendingJoinRequest(client);
+        return;
     }
 
     int spectatedBotUserId = g_iPendingJoinBotUserId[client];
@@ -934,7 +986,7 @@ public Action Timer_AttemptJoin(Handle timer, any userId)
         invalidTarget
     ))
     {
-        return Plugin_Stop;
+        return;
     }
 
     if (invalidTarget)
@@ -948,7 +1000,8 @@ public Action Timer_AttemptJoin(Handle timer, any userId)
             );
         }
 
-        return Plugin_Stop;
+        ClearPendingJoinRequest(client);
+        return;
     }
 
     if (attemptedAny)
@@ -960,7 +1013,7 @@ public Action Timer_AttemptJoin(Handle timer, any userId)
         PrintToChat(client, g_sNoBotMessage[GetRbsLanguage(client)]);
     }
 
-    return Plugin_Stop;
+    ClearPendingJoinRequest(client);
 }
 
 bool TryJoinSurvivorInOrder(
@@ -1064,7 +1117,7 @@ bool TryTakeOverJoinBot(int client, int bot)
     SetHumanAfkState(client, false);
 
     g_iLastAfkBotUserId[client] = 0;
-    g_sPendingJoinTarget[client][0] = '\0';
+    ClearPendingJoinRequest(client);
 
     CreateTimer(AFK_MELEE_RESTORE_DELAY, Timer_RestoreAfkMelee, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
 
@@ -1087,27 +1140,7 @@ void PrintTakeoverFailedInstructions(int client)
         return;
     }
 
-    int language = GetRbsLanguage(client);
-    PrintToChat(client, g_sTakeoverFailedMessage[language]);
-    PrintToChat(client, g_sJoinCommandMessage[language]);
-}
-
-public Action Timer_JoinHints(Handle timer)
-{
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (!IsHumanInGame(client) || GetClientTeam(client) != TEAM_SPECTATOR)
-        {
-            continue;
-        }
-
-        if (HasAvailableBotForClient(client))
-        {
-            PrintAvailableJoinInstructions(client);
-        }
-    }
-
-    return Plugin_Continue;
+    PrintToChat(client, g_sTakeoverFailedMessage[GetRbsLanguage(client)]);
 }
 
 public void Event_PlayerBotReplace(Event event, const char[] name, bool dontBroadcast)
@@ -1131,17 +1164,9 @@ public void Event_PlayerBotReplace(Event event, const char[] name, bool dontBroa
      */
     SaveAfkMeleeFromSurvivor(player, bot);
     SetHumanAfkState(player, true);
-    StartAfkReturnLock(player);
+    ResetAfkReturnCountdownState(player);
 
-    PrintReturnInstructions(player);
     EnsureEmptyServerRestoreTimer();
-
-    CreateTimer(
-        AFK_BOT_TELEPORT_DELAY,
-        Timer_TeleportAfkBotToSurvivors,
-        GetClientUserId(bot),
-        TIMER_FLAG_NO_MAPCHANGE
-    );
 
     /*
      * If this is the only real human in-game, turn native idle into a real
@@ -1210,620 +1235,6 @@ public Action Timer_ConvertLoneNativeIdleToSpectator(Handle timer, any playerUse
     return Plugin_Stop;
 }
 
-public Action Timer_TeleportAfkBotToSurvivors(Handle timer, any botUserId)
-{
-    int bot = GetClientOfUserId(botUserId);
-    if (!IsMobileSurvivor(bot) || !IsFakeClient(bot))
-    {
-        return Plugin_Stop;
-    }
-
-    TeleportSurvivorBotToActiveGroup(bot);
-    return Plugin_Stop;
-}
-
-public Action Timer_CheckStrandedSurvivorBots(Handle timer)
-{
-    // The incap plugin owns urgent rescue teleports. Do not let this periodic
-    // stranded/rusher watchdog compete with it while somebody needs rescue.
-    if (HasIncapacitatedSurvivor()
-        || HasDominatedSurvivor()
-        || HasLedgeHangingSurvivor())
-    {
-        return Plugin_Continue;
-    }
-
-    for (int bot = 1; bot <= MaxClients; bot++)
-    {
-        if (!IsMobileSurvivor(bot) || !IsFakeClient(bot))
-        {
-            continue;
-        }
-
-        // Existing priority: recover a bot that is stranded from every active
-        // Survivor before evaluating the separate rusher catch-up trigger.
-        if (IsSurvivorBotTooFarFromActiveSurvivors(bot))
-        {
-            TeleportSurvivorBotToActiveGroup(bot);
-            continue;
-        }
-
-        // Rusher catch-up: if the most advanced active human is farther than
-        // the same stranded distance, move this bot specifically toward that
-        // human. The global incap guard above still pauses all periodic moves.
-        int rusher = FindMostAdvancedHumanSurvivor(bot);
-        if (rusher != 0
-            && IsSurvivorBotTooFarFromHuman(bot, rusher)
-            && !IsSurvivorBotCloseToOtherRealHuman(bot, rusher))
-        {
-            TeleportSurvivorBotToSurvivor(bot, rusher);
-        }
-    }
-
-    return Plugin_Continue;
-}
-
-public Action Timer_RecordSurvivorPositions(Handle timer)
-{
-    RecordSurvivorPositions();
-    return Plugin_Continue;
-}
-
-bool TeleportSurvivorBotToActiveGroup(int bot)
-{
-    if (!IsMobileSurvivor(bot) || !IsFakeClient(bot))
-    {
-        return false;
-    }
-
-    int target = FindMostAdvancedHumanSurvivor(bot);
-    if (target == 0)
-    {
-        target = FindRandomActiveHumanSurvivor(bot);
-    }
-
-    if (target == 0)
-    {
-        target = FindLargestSurvivorClusterAnchor(bot);
-    }
-
-    return TeleportSurvivorBotToSurvivor(bot, target);
-}
-
-bool TeleportSurvivorBotToSurvivor(int bot, int target)
-{
-    if (!IsMobileSurvivor(bot)
-        || !IsFakeClient(bot)
-        || target == bot
-        || !IsMobileSurvivor(target))
-    {
-        return false;
-    }
-
-    float destination[3];
-    if (!FindHistoricalTeleportDestination(target, bot, destination))
-    {
-        return false;
-    }
-
-    TeleportEntity(bot, destination, NULL_VECTOR, NULL_VECTOR);
-    return true;
-}
-
-void RecordSurvivorPositions()
-{
-    for (int survivor = 1; survivor <= MaxClients; survivor++)
-    {
-        if (!IsMobileSurvivor(survivor))
-        {
-            ClearSurvivorPositionHistory(survivor);
-            continue;
-        }
-
-        int index = g_iSurvivorPositionNext[survivor];
-        float origin[3];
-        GetClientAbsOrigin(survivor, origin);
-
-        g_fSurvivorPositionHistory[survivor][index][0] = origin[0];
-        g_fSurvivorPositionHistory[survivor][index][1] = origin[1];
-        g_fSurvivorPositionHistory[survivor][index][2] = origin[2];
-
-        g_iSurvivorPositionNext[survivor] = (index + 1) % SURVIVOR_POSITION_HISTORY_SIZE;
-        if (g_iSurvivorPositionCount[survivor] < SURVIVOR_POSITION_HISTORY_SIZE)
-        {
-            g_iSurvivorPositionCount[survivor]++;
-        }
-    }
-}
-
-void ClearAllSurvivorPositionHistory()
-{
-    for (int survivor = 1; survivor <= MaxClients; survivor++)
-    {
-        ClearSurvivorPositionHistory(survivor);
-    }
-}
-
-void ClearSurvivorPositionHistory(int survivor)
-{
-    if (survivor < 1 || survivor > MaxClients)
-    {
-        return;
-    }
-
-    g_iSurvivorPositionCount[survivor] = 0;
-    g_iSurvivorPositionNext[survivor] = 0;
-
-    for (int index = 0; index < SURVIVOR_POSITION_HISTORY_SIZE; index++)
-    {
-        g_fSurvivorPositionHistory[survivor][index][0] = 0.0;
-        g_fSurvivorPositionHistory[survivor][index][1] = 0.0;
-        g_fSurvivorPositionHistory[survivor][index][2] = 0.0;
-    }
-}
-
-bool HasSurvivorPositionHistory(int survivor)
-{
-    return survivor >= 1
-        && survivor <= MaxClients
-        && g_iSurvivorPositionCount[survivor] > 0;
-}
-
-bool GetSurvivorHistoryPosition(int survivor, int chronologicalIndex, float origin[3])
-{
-    if (!HasSurvivorPositionHistory(survivor)
-        || chronologicalIndex < 0
-        || chronologicalIndex >= g_iSurvivorPositionCount[survivor])
-    {
-        return false;
-    }
-
-    int oldest = g_iSurvivorPositionNext[survivor] - g_iSurvivorPositionCount[survivor];
-    while (oldest < 0)
-    {
-        oldest += SURVIVOR_POSITION_HISTORY_SIZE;
-    }
-
-    int index = (oldest + chronologicalIndex) % SURVIVOR_POSITION_HISTORY_SIZE;
-    origin[0] = g_fSurvivorPositionHistory[survivor][index][0];
-    origin[1] = g_fSurvivorPositionHistory[survivor][index][1];
-    origin[2] = g_fSurvivorPositionHistory[survivor][index][2];
-    return true;
-}
-
-bool FindHistoricalTeleportDestination(int survivor, int bot, float destination[3])
-{
-    int count = g_iSurvivorPositionCount[survivor];
-    if (count <= 0)
-    {
-        return false;
-    }
-
-    float recorded[3];
-    float newest[3];
-    bool haveNewest = false;
-
-    // Start with the oldest sample, approximately ten seconds behind the
-    // active Survivor, then move forward through the history until a safe
-    // grounded position is found.
-    for (int chronologicalIndex = 0; chronologicalIndex < count; chronologicalIndex++)
-    {
-        if (!GetSurvivorHistoryPosition(survivor, chronologicalIndex, recorded))
-        {
-            continue;
-        }
-
-        newest[0] = recorded[0];
-        newest[1] = recorded[1];
-        newest[2] = recorded[2];
-        haveNewest = true;
-
-        if (ResolveSafeTeleportPosition(recorded, bot, destination))
-        {
-            return true;
-        }
-    }
-
-    // If every stored point is a ledge, blocked, or too steep, search around
-    // the newest sample for nearby ground rather than teleporting into a wall
-    // or over an unsafe drop.
-    return haveNewest && FindSafePositionAround(newest, bot, destination);
-}
-
-bool ResolveSafeTeleportPosition(const float requested[3], int bot, float destination[3])
-{
-    float xOffsets[5] = {0.0, 12.0, 12.0, -12.0, -12.0};
-    float yOffsets[5] = {0.0, 12.0, -12.0, 12.0, -12.0};
-    float centerGroundZ = 0.0;
-    float highestGroundZ = 0.0;
-
-    for (int sample = 0; sample < sizeof(xOffsets); sample++)
-    {
-        float groundRequest[3];
-        groundRequest[0] = requested[0] + xOffsets[sample];
-        groundRequest[1] = requested[1] + yOffsets[sample];
-        groundRequest[2] = requested[2];
-
-        float ground[3];
-        if (!FindWalkableGround(groundRequest, ground))
-        {
-            return false;
-        }
-
-        if (sample == 0)
-        {
-            centerGroundZ = ground[2];
-            highestGroundZ = ground[2];
-        }
-        else
-        {
-            if (FloatAbs(ground[2] - centerGroundZ) > TELEPORT_MAX_GROUND_VARIATION)
-            {
-                return false;
-            }
-
-            if (ground[2] > highestGroundZ)
-            {
-                highestGroundZ = ground[2];
-            }
-        }
-    }
-
-    float candidate[3];
-    candidate[0] = requested[0];
-    candidate[1] = requested[1];
-    candidate[2] = highestGroundZ + 2.0;
-
-    float hullMins[3] = {-16.0, -16.0, 0.0};
-    float hullMaxs[3] = {16.0, 16.0, 72.0};
-    Handle trace = TR_TraceHullFilterEx(
-        candidate,
-        candidate,
-        hullMins,
-        hullMaxs,
-        MASK_PLAYERSOLID,
-        TraceFilter_IgnoreTeleportingBot,
-        bot
-    );
-
-    bool clear = !TR_DidHit(trace);
-    delete trace;
-
-    if (!clear)
-    {
-        return false;
-    }
-
-    destination[0] = candidate[0];
-    destination[1] = candidate[1];
-    destination[2] = candidate[2];
-    return true;
-}
-
-bool FindWalkableGround(const float requested[3], float ground[3])
-{
-    float traceStart[3];
-    float traceEnd[3];
-
-    traceStart[0] = requested[0];
-    traceStart[1] = requested[1];
-    traceStart[2] = requested[2] + TELEPORT_GROUND_TRACE_UP;
-
-    traceEnd[0] = requested[0];
-    traceEnd[1] = requested[1];
-    traceEnd[2] = requested[2] - TELEPORT_GROUND_TRACE_DOWN;
-
-    Handle trace = TR_TraceRayFilterEx(
-        traceStart,
-        traceEnd,
-        MASK_PLAYERSOLID,
-        RayType_EndPoint,
-        TraceFilter_IgnorePlayers
-    );
-
-    if (!TR_DidHit(trace))
-    {
-        delete trace;
-        return false;
-    }
-
-    TR_GetEndPosition(ground, trace);
-
-    float normal[3];
-    TR_GetPlaneNormal(trace, normal);
-    delete trace;
-
-    float drop = requested[2] - ground[2];
-    if (drop > TELEPORT_MAX_GROUND_DROP
-        || normal[2] < TELEPORT_MIN_GROUND_NORMAL_Z)
-    {
-        return false;
-    }
-
-    return true;
-}
-
-bool FindSafePositionAround(const float center[3], int bot, float destination[3])
-{
-    float radii[TELEPORT_FALLBACK_RING_COUNT] = {32.0, 56.0, 80.0};
-
-    for (int ring = 0; ring < TELEPORT_FALLBACK_RING_COUNT; ring++)
-    {
-        for (int direction = 0; direction < TELEPORT_FALLBACK_DIRECTIONS; direction++)
-        {
-            float angle = DegToRad(float(direction) * 45.0);
-            float candidate[3];
-            candidate[0] = center[0] + (Cosine(angle) * radii[ring]);
-            candidate[1] = center[1] + (Sine(angle) * radii[ring]);
-            candidate[2] = center[2];
-
-            if (ResolveSafeTeleportPosition(candidate, bot, destination))
-            {
-                return true;
-            }
-        }
-    }
-
-    return false;
-}
-
-public bool TraceFilter_IgnorePlayers(int entity, int contentsMask)
-{
-    return entity < 1 || entity > MaxClients;
-}
-
-public bool TraceFilter_IgnoreTeleportingBot(int entity, int contentsMask, any bot)
-{
-    return entity != bot;
-}
-
-bool IsSurvivorBotTooFarFromActiveSurvivors(int bot)
-{
-    float botOrigin[3];
-    GetClientAbsOrigin(bot, botOrigin);
-
-    bool foundHuman = false;
-    float nearestDistance = 0.0;
-
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (client == bot || !IsMobileSurvivor(client) || IsFakeClient(client))
-        {
-            continue;
-        }
-
-        float survivorOrigin[3];
-        GetClientAbsOrigin(client, survivorOrigin);
-
-        float distance = GetVectorDistance(botOrigin, survivorOrigin);
-        if (!foundHuman || distance < nearestDistance)
-        {
-            foundHuman = true;
-            nearestDistance = distance;
-        }
-    }
-
-    if (foundHuman)
-    {
-        return nearestDistance > STRANDED_BOT_DISTANCE;
-    }
-
-    bool foundSurvivor = false;
-    for (int survivor = 1; survivor <= MaxClients; survivor++)
-    {
-        if (survivor == bot || !IsMobileSurvivor(survivor))
-        {
-            continue;
-        }
-
-        float survivorOrigin[3];
-        GetClientAbsOrigin(survivor, survivorOrigin);
-
-        float distance = GetVectorDistance(botOrigin, survivorOrigin);
-        if (!foundSurvivor || distance < nearestDistance)
-        {
-            foundSurvivor = true;
-            nearestDistance = distance;
-        }
-    }
-
-    return foundSurvivor && nearestDistance > STRANDED_BOT_DISTANCE;
-}
-
-bool IsSurvivorBotTooFarFromHuman(int bot, int human)
-{
-    if (!IsMobileSurvivor(bot)
-        || !IsFakeClient(bot)
-        || !IsMobileSurvivor(human)
-        || IsFakeClient(human))
-    {
-        return false;
-    }
-
-    float botOrigin[3];
-    float humanOrigin[3];
-    GetClientAbsOrigin(bot, botOrigin);
-    GetClientAbsOrigin(human, humanOrigin);
-
-    return GetVectorDistance(botOrigin, humanOrigin) > STRANDED_BOT_DISTANCE;
-}
-
-bool IsSurvivorBotCloseToOtherRealHuman(int bot, int excludedHuman)
-{
-    if (!IsMobileSurvivor(bot) || !IsFakeClient(bot))
-    {
-        return false;
-    }
-
-    float botOrigin[3];
-    GetClientAbsOrigin(bot, botOrigin);
-
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (client == excludedHuman
-            || !IsMobileSurvivor(client)
-            || IsFakeClient(client))
-        {
-            continue;
-        }
-
-        float humanOrigin[3];
-        GetClientAbsOrigin(client, humanOrigin);
-
-        if (GetVectorDistance(botOrigin, humanOrigin) <= SURVIVOR_CLUSTER_RADIUS)
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-int FindMostAdvancedHumanSurvivor(int excludedBot)
-{
-    if (GetFeatureStatus(FeatureType_Native, "L4D2Direct_GetFlowDistance")
-        != FeatureStatus_Available)
-    {
-        return 0;
-    }
-
-    int target = 0;
-    float highestFlow = 0.0;
-
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (client == excludedBot
-            || !IsMobileSurvivor(client)
-            || IsFakeClient(client)
-            || !HasSurvivorPositionHistory(client))
-        {
-            continue;
-        }
-
-        float flow = L4D2Direct_GetFlowDistance(client);
-        if (flow <= 0.0)
-        {
-            continue;
-        }
-
-        if (target == 0 || flow > highestFlow)
-        {
-            target = client;
-            highestFlow = flow;
-        }
-    }
-
-    return target;
-}
-
-int FindRandomActiveHumanSurvivor(int excludedBot)
-{
-    int candidates[MAXPLAYERS + 1];
-    int count = 0;
-
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (client == excludedBot
-            || !IsMobileSurvivor(client)
-            || IsFakeClient(client)
-            || !HasSurvivorPositionHistory(client))
-        {
-            continue;
-        }
-
-        candidates[count++] = client;
-    }
-
-    return count > 0 ? candidates[GetRandomInt(0, count - 1)] : 0;
-}
-
-int FindLargestSurvivorClusterAnchor(int bot)
-{
-    int largestClusterAnchor = 0;
-    int largestClusterSize = 0;
-    float smallestClusterSpread = 0.0;
-
-    int nearestSurvivor = 0;
-    float nearestSurvivorDistance = 0.0;
-
-    float botOrigin[3];
-    GetClientAbsOrigin(bot, botOrigin);
-
-    for (int candidate = 1; candidate <= MaxClients; candidate++)
-    {
-        if (candidate == bot
-            || !IsMobileSurvivor(candidate)
-            || !HasSurvivorPositionHistory(candidate))
-        {
-            continue;
-        }
-
-        // Distance from the AFK bot is used only as a solo fallback. It never
-        // affects which valid Survivor cluster is selected.
-        float candidateOrigin[3];
-        GetClientAbsOrigin(candidate, candidateOrigin);
-
-        float fallbackDistance = GetVectorDistance(botOrigin, candidateOrigin);
-        if (nearestSurvivor == 0 || fallbackDistance < nearestSurvivorDistance)
-        {
-            nearestSurvivor = candidate;
-            nearestSurvivorDistance = fallbackDistance;
-        }
-
-        int clusterSize = 0;
-        float clusterSpread = 0.0;
-        GetSurvivorClusterScore(candidate, bot, clusterSize, clusterSpread);
-
-        if (clusterSize < 2)
-        {
-            continue;
-        }
-
-        if (largestClusterAnchor == 0
-            || clusterSize > largestClusterSize
-            || (clusterSize == largestClusterSize && clusterSpread < smallestClusterSpread))
-        {
-            largestClusterAnchor = candidate;
-            largestClusterSize = clusterSize;
-            smallestClusterSpread = clusterSpread;
-        }
-    }
-
-    return largestClusterAnchor != 0 ? largestClusterAnchor : nearestSurvivor;
-}
-
-void GetSurvivorClusterScore(
-    int anchor,
-    int excludedBot,
-    int &clusterSize,
-    float &clusterSpread
-)
-{
-    float anchorOrigin[3];
-    GetClientAbsOrigin(anchor, anchorOrigin);
-
-    clusterSize = 0;
-    clusterSpread = 0.0;
-
-    for (int survivor = 1; survivor <= MaxClients; survivor++)
-    {
-        if (survivor == excludedBot || !IsMobileSurvivor(survivor))
-        {
-            continue;
-        }
-
-        float survivorOrigin[3];
-        GetClientAbsOrigin(survivor, survivorOrigin);
-
-        float distance = GetVectorDistance(anchorOrigin, survivorOrigin);
-        if (distance <= SURVIVOR_CLUSTER_RADIUS)
-        {
-            clusterSize++;
-            clusterSpread += distance;
-        }
-    }
-}
-
 public void Event_BotPlayerReplace(Event event, const char[] name, bool dontBroadcast)
 {
     int player = GetClientOfUserId(event.GetInt("player"));
@@ -1833,12 +1244,11 @@ public void Event_BotPlayerReplace(Event event, const char[] name, bool dontBroa
     }
 
     /*
-     * L4D_OnTakeOverBot blocks the normal native return while the 5-second
-     * lock is active. Reaching bot_player_replace therefore means the return
-     * was allowed and completed normally.
+     * User/native takeover requests are routed through the on-demand countdown.
+     * Reaching bot_player_replace means the queued/native return completed, so
+     * cancel any stale countdown/request state immediately.
      */
-    g_fAfkReturnUnlockAt[player] = 0.0;
-    g_bAfkReturnCountdownActive[player] = false;
+    ResetAfkReturnCountdownState(player);
     g_iLastAfkBotUserId[player] = 0;
 
     SetHumanAfkState(player, false);
@@ -1852,13 +1262,45 @@ public void Event_BotPlayerReplace(Event event, const char[] name, bool dontBroa
     );
 }
 
+public void Event_PlayerTeam(Event event, const char[] name, bool dontBroadcast)
+{
+    if (event.GetBool("disconnect"))
+    {
+        return;
+    }
+
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (!IsHumanInGame(client))
+    {
+        return;
+    }
+
+    int newTeam = event.GetInt("team");
+    int oldTeam = event.GetInt("oldteam");
+
+    // One reminder for an actual transition into Spectator. A recent death
+    // reminder owns a 30-second de-duplication window, so !afk immediately
+    // after death does not print a second instruction.
+    if (newTeam == TEAM_SPECTATOR && oldTeam != TEAM_SPECTATOR)
+    {
+        PrintSpectatorJoinReminder(client);
+    }
+}
+
 public void Event_PlayerDeathPre(Event event, const char[] name, bool dontBroadcast)
 {
     int client = GetClientOfUserId(event.GetInt("userid"));
     if (!IsHumanInGame(client)
-        || GetClientTeam(client) != TEAM_SURVIVOR
-        || g_bHumanAfk[client]
-        || g_bLastActiveSurvivorDeathOverride)
+        || GetClientTeam(client) != TEAM_SURVIVOR)
+    {
+        return;
+    }
+
+    // One death-specific reminder. It also suppresses the Spectator-entry
+    // reminder for 30 seconds in case the player immediately uses !afk.
+    PrintDeathJoinReminder(client);
+
+    if (g_bHumanAfk[client] || g_bLastActiveSurvivorDeathOverride)
     {
         return;
     }
@@ -1871,20 +1313,6 @@ public void Event_PlayerDeathPre(Event event, const char[] name, bool dontBroadc
     {
         g_bLastActiveSurvivorDeathOverride = true;
         SetAllBotGame(true);
-    }
-}
-
-public void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast)
-{
-    int client = GetClientOfUserId(event.GetInt("userid"));
-    if (!IsHumanInGame(client) || GetClientTeam(client) != TEAM_SURVIVOR)
-    {
-        return;
-    }
-
-    if (HasAvailableAliveBotForClient(client))
-    {
-        PrintAvailableJoinInstructions(client);
     }
 }
 
@@ -2131,21 +1559,6 @@ bool HasAvailableBotForClient(int client)
     return false;
 }
 
-bool HasAvailableAliveBotForClient(int client)
-{
-    for (int bot = 1; bot <= MaxClients; bot++)
-    {
-        if (IsSurvivorBot(bot)
-            && IsPlayerAlive(bot)
-            && !IsBotReservedForOtherHuman(bot, client))
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 bool IsBotReservedForOtherHuman(int bot, int requestingClient)
 {
     if (!IsSurvivorBot(bot))
@@ -2189,7 +1602,9 @@ bool TakeOverExistingBot(int client, int bot, bool botWasAlive)
     }
 
     SDKCall(g_hSetHumanSpec, bot, client);
+    g_bExecutingQueuedTakeover[client] = true;
     bool taken = SDKCall(g_hTakeOverBot, client, true);
+    g_bExecutingQueuedTakeover[client] = false;
     if (!taken)
     {
         return false;
@@ -2699,17 +2114,17 @@ void ResetClientAfkState(int client)
         return;
     }
 
-    g_fAfkReturnUnlockAt[client] = 0.0;
-    g_bAfkReturnCountdownActive[client] = false;
+    ResetAfkReturnCountdownState(client);
     g_bManualAfkUnlinkTimerActive[client] = false;
     g_fManualAfkUnlinkUntil[client] = 0.0;
     ClearSavedAfkMelee(client);
     g_iLastAfkBotUserId[client] = 0;
     g_iPendingJoinBotUserId[client] = 0;
-    g_bJoinQueued[client] = false;
+    g_bPendingJoinAfterLock[client] = false;
+    g_bExecutingQueuedTakeover[client] = false;
     g_sPendingJoinTarget[client][0] = '\0';
     g_fKeepDeadUntil[client] = 0.0;
-    ClearSurvivorPositionHistory(client);
+    g_fSuppressSpectatorReminderUntil[client] = 0.0;
 }
 
 
@@ -2900,153 +2315,6 @@ bool IsHumanInGame(int client)
         && client <= MaxClients
         && IsClientInGame(client)
         && !IsFakeClient(client);
-}
-
-bool HasIncapacitatedSurvivor()
-{
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (client < 1
-            || client > MaxClients
-            || !IsClientInGame(client)
-            || GetClientTeam(client) != TEAM_SURVIVOR
-            || !IsPlayerAlive(client))
-        {
-            continue;
-        }
-
-        if (HasEntProp(client, Prop_Send, "m_isIncapacitated")
-            && GetEntProp(client, Prop_Send, "m_isIncapacitated") != 0)
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-bool HasLedgeHangingSurvivor()
-{
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (client < 1
-            || client > MaxClients
-            || !IsClientInGame(client)
-            || GetClientTeam(client) != TEAM_SURVIVOR
-            || !IsPlayerAlive(client))
-        {
-            continue;
-        }
-
-        if (HasEntProp(client, Prop_Send, "m_isHangingFromLedge")
-            && GetEntProp(client, Prop_Send, "m_isHangingFromLedge") != 0)
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-bool HasDominatedSurvivor()
-{
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (client < 1
-            || client > MaxClients
-            || !IsClientInGame(client)
-            || GetClientTeam(client) != TEAM_SURVIVOR
-            || !IsPlayerAlive(client))
-        {
-            continue;
-        }
-
-        if (GetFeatureStatus(
-                FeatureType_Native,
-                "L4D2_GetSpecialInfectedDominatingMe"
-            ) == FeatureStatus_Available
-            && L4D2_GetSpecialInfectedDominatingMe(client) > 0)
-        {
-            return true;
-        }
-
-        if (GetDominatingInfectedFromSendProps(client) > 0)
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-int GetDominatingInfectedFromSendProps(int client)
-{
-    int attacker = GetSendPropEntityOrDefault(client, "m_pummelAttacker", -1);
-    if (attacker > 0)
-    {
-        return attacker;
-    }
-
-    attacker = GetSendPropEntityOrDefault(client, "m_carryAttacker", -1);
-    if (attacker > 0)
-    {
-        return attacker;
-    }
-
-    attacker = GetSendPropEntityOrDefault(client, "m_pounceAttacker", -1);
-    if (attacker > 0)
-    {
-        return attacker;
-    }
-
-    attacker = GetSendPropEntityOrDefault(client, "m_tongueOwner", -1);
-    if (attacker > 0)
-    {
-        return attacker;
-    }
-
-    return GetSendPropEntityOrDefault(client, "m_jockeyAttacker", -1);
-}
-
-int GetSendPropEntityOrDefault(int client, const char[] prop, int defaultValue)
-{
-    if (client >= 1
-        && client <= MaxClients
-        && IsClientInGame(client)
-        && IsPlayerAlive(client)
-        && GetClientTeam(client) == TEAM_SURVIVOR
-        && HasEntProp(client, Prop_Send, prop))
-    {
-        return GetEntPropEnt(client, Prop_Send, prop);
-    }
-
-    return defaultValue;
-}
-
-bool IsMobileSurvivor(int client)
-{
-    if (client < 1
-        || client > MaxClients
-        || !IsClientInGame(client)
-        || GetClientTeam(client) != TEAM_SURVIVOR
-        || !IsPlayerAlive(client))
-    {
-        return false;
-    }
-
-    if (HasEntProp(client, Prop_Send, "m_isIncapacitated")
-        && GetEntProp(client, Prop_Send, "m_isIncapacitated") != 0)
-    {
-        return false;
-    }
-
-    if (HasEntProp(client, Prop_Send, "m_isHangingFromLedge")
-        && GetEntProp(client, Prop_Send, "m_isHangingFromLedge") != 0)
-    {
-        return false;
-    }
-
-    return true;
 }
 
 bool IsSurvivorBot(int client)
