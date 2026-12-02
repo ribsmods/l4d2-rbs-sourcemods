@@ -10,20 +10,35 @@
  * 4. Do not add plugin ConVars, including a version ConVar.
  * 5. Use l4d2_rbs_pdata as the source for connected-player membership, rank and total points.
  * 6. Write plugin activity to logs/l4d2_rbs_rank.log.
- * 7. Keep player-facing text localized in English, Spanish and Portuguese.
- * 8. Read each client's current SourceMod language whenever a message needs it.
- * 9. Keep the L4D chat color formatting used by the RBS plugins.
+ * 7. Use native SourceMod phrase files for all player-facing text in the 12 standard RBS languages.
+ * 8. Use %T with the actual recipient; keep logs in English and never use runtime LibreTranslate for fixed messages.
+ * 9. Keep the L4D chat colors and send localized chat through MultiColors C_SayText2 (USERMSG_BLOCKHOOKS).
  * 10. Do not duplicate l4d2_rbs_announce's saferoom membership roster. This plugin owns only rank, bounty and payout displays.
  */
 
+// Version 1.14 - Weight final payout health by each human player's earned participation.
+//                Resolve AFK players to their idle bot so their body health contributes
+//                proportionally; keep Bounty-generation health active-human-only.
+//                Update payout expressions, roster wording and payout logs.
+// Version 1.13 - Expand !rank into the main ranking panel: show connected-player ranks first,
+//                then selectable Rank refresh, Bounty, Other Players' Rank and Top 10 options.
+//                Keep the standalone !rankmenu command and remove the automatic Bounty chat dump
+//                when opening !rank; Bounty details are shown only when selected.
+// Version 1.12 - Apply alive/Survivor/not-AFK eligibility only when participation events
+//                are earned. Preserve each player's accumulated participation if they later
+//                die, go AFK or switch teams, and pay connected humans who earned participation
+//                even when inactive at round end. Keep the server-rate modifier removed.
+// Version 1.11 - Count participation only while a human Survivor is alive and not AFK;
+//                initially require the same eligibility for final payouts. Remove the server-rate
+//                payout modifier and all related calculations, messages and log fields.
+//                Preserve the existing Bounty, health, time, SQL and localization behavior.
+// Version 1.10 - Native SourceMod localization for chat, rank panels and menus in 12 languages.
+//                Preserve scoring, numeric precision and SQL; bypass chat hooks.
 // Version 1.08 - Remove all internal Survivor friendly-fire detection and punishment hooks.
 //                Expose RBSRank_AddPayoutReduction(client, amount, immediatePunishment) so
 //                other plugins decide responsibility and Rank only applies the requested
 //                payout reduction plus the existing optional immediate point punishment.
 //                Rename payout displays/log fields to generic reduction wording.
-// Version 1.07 - Apply a shared tickrate payout weight: 30 tick has no reduction and each
-//                tick above 30 reduces payout by 1%, up to 70% reduction at 100 tick.
-//                Show live tickrate, reduction and remaining weight in final payout chat/logs.
 // Version 1.06 - Fix SQL point-update log formatting: the signed integer format previously
 //                corrupted later log arguments, producing bad reason/affected_rows output.
 //                Use standard %d formatting so committed/no-row SQL logs are accurate.
@@ -53,7 +68,7 @@
 #include <left4dhooks>
 #include <l4d2_rbs_pdata>
 
-#define PLUGIN_VERSION "1.09"
+#define PLUGIN_VERSION "1.14"
 #define STATS_DATABASE_CONFIG "l4dstats"
 #define STATS_POINTS_COLUMN "points_realism"
 #define STATS_GAMEMODE_REALISM 2
@@ -61,7 +76,6 @@
 #define PLAYER_DB_RETRY_DELAY 3.0
 #define PLAYER_DB_MAX_RETRIES 10
 
-#define TEAM_SPECTATOR 1
 #define TEAM_SURVIVOR  2
 #define TEAM_INFECTED  3
 
@@ -78,8 +92,6 @@
 #define WEAPON_WEIGHT_T2 2
 #define WEAPON_WEIGHT_T3 1
 #define TIME_REDUCTION_PER_MINUTE 0.04
-#define TICKRATE_MIN 30
-#define TICKRATE_MAX 100
 #define IMMEDIATE_PUNISH_WEIGHT 2.0
 #define MAX_LOG_MESSAGE 768
 #define CHAT_SEPARATOR_LENGTH 64
@@ -87,14 +99,6 @@
 #define L4D2_WEAPON_ID_MOLOTOV 13
 #define L4D2_WEAPON_ID_INCENDIARY_AMMO 30
 #define L4D2_WEAPON_ID_EXPLOSIVE_AMMO 31
-
-enum RankLanguage
-{
-    RankLanguage_English = 0,
-    RankLanguage_Portuguese,
-    RankLanguage_Spanish,
-    RankLanguage_Count
-};
 
 enum PrimaryTier
 {
@@ -139,6 +143,7 @@ bool g_bEverActiveThisRound[MAXPLAYERS + 1];
 int g_iParticipationCount[MAXPLAYERS + 1];
 float g_fPlayerPayoutReduction[MAXPLAYERS + 1];
 bool g_bCommonQualified[MAXPLAYERS + 1];
+bool g_bOtherPlayersReturnToMainPanel[MAXPLAYERS + 1];
 float g_fCommonPointValue[MAXPLAYERS + 1];
 float g_fRecentSpecialAmmoShotAt[MAXPLAYERS + 1];
 
@@ -162,6 +167,8 @@ public void OnPluginStart()
     {
         SetFailState("This plugin is for Left 4 Dead 2 only.");
     }
+
+    LoadTranslations("l4d2_rbs_rank.phrases");
 
     BuildPath(Path_SM, g_sLogPath, sizeof(g_sLogPath), "logs/l4d2_rbs_rank.log");
 
@@ -227,6 +234,7 @@ public void OnClientPutInServer(int client)
 {
     ResetClientRoundState(client);
     ResetClientDatabaseState(client);
+    g_bOtherPlayersReturnToMainPanel[client] = false;
     RequestFrame(Frame_RebuildAfkState);
 }
 
@@ -250,6 +258,7 @@ public void OnClientDisconnect(int client)
     ResetClientDatabaseState(client);
     g_bAfk[client] = false;
     g_iAfkBotUserId[client] = 0;
+    g_bOtherPlayersReturnToMainPanel[client] = false;
 }
 
 void ResetClientDatabaseState(int client)
@@ -411,6 +420,7 @@ bool IsActiveHumanSurvivor(int client)
 {
     return IsHumanClient(client)
         && GetClientTeam(client) == TEAM_SURVIVOR
+        && IsPlayerAlive(client)
         && !g_bAfk[client];
 }
 
@@ -485,14 +495,14 @@ bool ShouldScoringWindowBeOpen()
             body = human;
         }
 
-        if (body <= 0 || !IsSurvivorClient(body))
+        if (body <= 0 || !IsSurvivorClient(body) || !IsPlayerAlive(body))
         {
             continue;
         }
 
         humanBodies++;
 
-        if (IsPlayerAlive(body) && IsClientInFirstCheckpoint(body))
+        if (IsClientInFirstCheckpoint(body))
         {
             return false;
         }
@@ -924,7 +934,11 @@ void FinalizeCommonWindow()
             continue;
         }
 
-        if (IsActiveHumanSurvivor(client))
+        // The kill was validated while the human was alive and active. Keep its
+        // squad Bounty even if that player dies, goes AFK, or changes teams
+        // before this 30-second window is finalized. Participation is recorded
+        // separately for players who are active at finalization time.
+        if (IsHumanClient(client))
         {
             added += g_fCommonPointValue[client];
             generated++;
@@ -952,7 +966,7 @@ void FinalizeCommonWindow()
 
 void RegisterParticipationEvent()
 {
-    g_iTotalParticipationCount++;
+    int activeParticipants = 0;
 
     for (int client = 1; client <= MaxClients; client++)
     {
@@ -963,12 +977,27 @@ void RegisterParticipationEvent()
 
         g_bEverActiveThisRound[client] = true;
         g_iParticipationCount[client]++;
+        activeParticipants++;
+    }
+
+    // Do not add an empty event to the participation denominator. This can
+    // happen when a qualified common-infected kill is finalized after every
+    // human Survivor has died, gone AFK, or left the Survivor team.
+    if (activeParticipants > 0)
+    {
+        g_iTotalParticipationCount++;
     }
 }
 
 float GetParticipationFactor(int client)
 {
-    if (client < 1 || client > MaxClients || g_iTotalParticipationCount <= 0)
+    // Participation is historical credit earned at event time. Do not re-check
+    // the player's current team, life state or AFK state here: those conditions
+    // determine whether future events count, not whether earned credit survives.
+    if (client < 1
+        || client > MaxClients
+        || g_iParticipationCount[client] <= 0
+        || g_iTotalParticipationCount <= 0)
     {
         return 0.0;
     }
@@ -1004,51 +1033,47 @@ float GetTimeReduction()
     return reduction;
 }
 
-int GetServerTickrate()
+float GetPayoutHealthFactor(int human)
 {
-    float tickInterval = GetTickInterval();
-    if (tickInterval <= 0.0)
+    if (!IsHumanClient(human))
     {
-        return TICKRATE_MIN;
+        return 0.0;
     }
 
-    int tickrate = RoundToNearest(1.0 / tickInterval);
-
-    if (tickrate < TICKRATE_MIN)
+    // An AFK human's survivor body is their associated idle bot.
+    // ResolveDisplayBody keeps the health attributed to the correct human.
+    int body = ResolveDisplayBody(human);
+    if (body <= 0)
     {
-        return TICKRATE_MIN;
+        return 0.0;
     }
 
-    if (tickrate > TICKRATE_MAX)
-    {
-        return TICKRATE_MAX;
-    }
-
-    return tickrate;
+    return GetPermanentHealthFactor(body);
 }
 
-float GetTickrateReduction(int tickrate)
+float GetParticipationWeightedHealth(int human)
 {
-    if (tickrate < TICKRATE_MIN)
-    {
-        tickrate = TICKRATE_MIN;
-    }
-    else if (tickrate > TICKRATE_MAX)
-    {
-        tickrate = TICKRATE_MAX;
-    }
-
-    return float(tickrate - TICKRATE_MIN) / 100.0;
-}
-
-float GetTickrateWeight(int tickrate)
-{
-    return 1.0 - GetTickrateReduction(tickrate);
+    return GetPayoutHealthFactor(human) * GetParticipationFactor(human);
 }
 
 float GetFinalHealthMultiplier()
 {
-    float combinedHealth = GetCombinedActiveHealth();
+    float combinedHealth = 0.0;
+
+    // Iterate humans rather than Survivor bodies so an AFK replacement bot is
+    // counted once and weighted by its owning human's historical participation.
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!IsHumanClient(client)
+            || !g_bEverActiveThisRound[client]
+            || g_iParticipationCount[client] <= 0)
+        {
+            continue;
+        }
+
+        combinedHealth += GetParticipationWeightedHealth(client);
+    }
+
     return combinedHealth > 1.0 ? combinedHealth : 1.0;
 }
 
@@ -1069,15 +1094,11 @@ void HandleSuccessfulRoundEnd(const char[] eventName)
 
     float finalHealthMultiplier = GetFinalHealthMultiplier();
     float timeReduction = GetTimeReduction();
-    int tickrate = GetServerTickrate();
-    float tickrateReduction = GetTickrateReduction(tickrate);
-    float tickrateWeight = GetTickrateWeight(tickrate);
 
     float squadPayout =
         g_fBounty
         * finalHealthMultiplier
-        * (1.0 - timeReduction)
-        * tickrateWeight;
+        * (1.0 - timeReduction);
 
     if (squadPayout < 0.0)
     {
@@ -1087,19 +1108,23 @@ void HandleSuccessfulRoundEnd(const char[] eventName)
     BroadcastPayoutRoster(
         squadPayout,
         finalHealthMultiplier,
-        timeReduction,
-        tickrate,
-        tickrateReduction,
-        tickrateWeight);
+        timeReduction);
 
     for (int client = 1; client <= MaxClients; client++)
     {
-        if (!IsHumanClient(client) || !g_bEverActiveThisRound[client])
+        // Payout eligibility is based on having earned participation earlier in
+        // this round, not on the player's state at the moment the round ends.
+        // A connected player keeps their earned share after death, AFK or a team change.
+        if (!IsHumanClient(client)
+            || !g_bEverActiveThisRound[client]
+            || g_iParticipationCount[client] <= 0)
         {
             continue;
         }
 
         float participation = GetParticipationFactor(client);
+        float bodyHealth = GetPayoutHealthFactor(client);
+        float weightedHealth = bodyHealth * participation;
         float personalReduction = g_fPlayerPayoutReduction[client];
         if (personalReduction > 1.0)
         {
@@ -1120,29 +1145,25 @@ void HandleSuccessfulRoundEnd(const char[] eventName)
 
         WriteRankLog(
             "PAYOUT",
-            "%N payout %.2f -> db=%d participation=%.3f payout_reduction=%.3f squad=%.2f tickrate=%d tickrate_reduction=%.3f tickrate_weight=%.3f.",
+            "%N payout %.2f -> db=%d participation=%.3f body_health=%.3f weighted_health=%.3f payout_reduction=%.3f squad=%.2f.",
             client,
             playerPayout,
             databasePoints,
             participation,
+            bodyHealth,
+            weightedHealth,
             personalReduction,
-            squadPayout,
-            tickrate,
-            tickrateReduction,
-            tickrateWeight);
+            squadPayout);
     }
 
     WriteRankLog(
         "ROUND",
-        "Successful end event=%s bounty=%.2f health_multiplier=%.2f active_seconds=%.2f time_reduction=%.3f tickrate=%d tickrate_reduction=%.3f tickrate_weight=%.3f squad_payout=%.2f participation_events=%d.",
+        "Successful end event=%s bounty=%.2f weighted_health_multiplier=%.2f active_seconds=%.2f time_reduction=%.3f squad_payout=%.2f participation_events=%d.",
         eventName,
         g_fBounty,
         finalHealthMultiplier,
         g_fActiveMapSeconds,
         timeReduction,
-        tickrate,
-        tickrateReduction,
-        tickrateWeight,
         squadPayout,
         g_iTotalParticipationCount);
 }
@@ -1304,38 +1325,28 @@ public Action Command_Bounty(int client, int args)
 
 void ShowBountyInfo(int client)
 {
-    RankLanguage language = GetRankLanguage(client);
+
     float combinedHealth = GetCombinedActiveHealth();
     float timeReduction = GetTimeReduction();
 
     char healthExpression[256];
     BuildActiveHealthExpression(healthExpression, sizeof(healthExpression));
 
-    switch (language)
-    {
-        case RankLanguage_Portuguese:
-        {
-            CPrintToChat(client, "\x05[RBS RANK]\x01 Bounty atual: \x04%.1f\x01 pontos.", g_fBounty);
-            CPrintToChat(client, "\x05[RBS RANK]\x01 Bônus: \x041 + (%s) × peso da arma do killer\x01; ativa somente se vida × peso > 5.", healthExpression);
-            CPrintToChat(client, "\x05[RBS RANK]\x01 Vida combinada: \x04%.2f\x01 | tempo ativo: \x04%.1fs\x01 | redução: \x04%.1f%%\x01.", combinedHealth, g_fActiveMapSeconds, timeReduction * 100.0);
-        }
-        case RankLanguage_Spanish:
-        {
-            CPrintToChat(client, "\x05[RBS RANK]\x01 Bounty actual: \x04%.1f\x01 puntos.", g_fBounty);
-            CPrintToChat(client, "\x05[RBS RANK]\x01 Bonus: \x041 + (%s) × peso del arma del killer\x01; se activa solo si vida × peso > 5.", healthExpression);
-            CPrintToChat(client, "\x05[RBS RANK]\x01 Vida combinada: \x04%.2f\x01 | tiempo activo: \x04%.1fs\x01 | reducción: \x04%.1f%%\x01.", combinedHealth, g_fActiveMapSeconds, timeReduction * 100.0);
-        }
-        default:
-        {
-            CPrintToChat(client, "\x05[RBS RANK]\x01 Total bounty: \x04%.1f\x01 points.", g_fBounty);
-            CPrintToChat(client, "\x05[RBS RANK]\x01 Bonus: \x041 + (%s) × killer weapon weight\x01; active only when health × weight > 5.", healthExpression);
-            CPrintToChat(client, "\x05[RBS RANK]\x01 Combined health: \x04%.2f\x01 | active time: \x04%.1fs\x01 | reduction: \x04%.1f%%\x01.", combinedHealth, g_fActiveMapSeconds, timeReduction * 100.0);
-        }
-    }
+    char bountyText[32];
+    FormatEx(bountyText, sizeof(bountyText), "%.1f", g_fBounty);
+    char healthText[32];
+    FormatEx(healthText, sizeof(healthText), "%.2f", combinedHealth);
+    char timeText[32];
+    FormatEx(timeText, sizeof(timeText), "%.1f", g_fActiveMapSeconds);
+    char reductionText[32];
+    FormatEx(reductionText, sizeof(reductionText), "%.1f%%", timeReduction * 100.0);
+    RankChat(client, 0, "\x05[RBS RANK]\x01 %T", "Rank_BountyTotal", client, bountyText);
+    RankChat(client, 0, "\x05[RBS RANK]\x01 %T", "Rank_BonusFormula", client, healthExpression);
+    RankChat(client, 0, "\x05[RBS RANK]\x01 %T", "Rank_BountyStatus", client, healthText, timeText, reductionText);
 
     char separator[CHAT_SEPARATOR_LENGTH + 1];
     BuildSeparator(separator, sizeof(separator));
-    CPrintToChat(client, "\x05%s\x01", separator);
+    RankChat(client, 0, "\x05%s\x01", separator);
 
     for (int player = 1; player <= MaxClients; player++)
     {
@@ -1344,49 +1355,40 @@ void ShowBountyInfo(int client)
             continue;
         }
 
-        PrintBountyPlayerLine(client, player, language, combinedHealth);
+        PrintBountyPlayerLine(client, player, combinedHealth);
     }
 
-    CPrintToChat(client, "\x05%s\x01", separator);
+    RankChat(client, 0, "\x05%s\x01", separator);
 }
 
-void PrintBountyPlayerLine(int recipient, int player, RankLanguage language, float combinedHealth)
+void PrintBountyPlayerLine(int recipient, int player, float combinedHealth)
 {
     float health = IsActiveHumanSurvivor(player) ? GetPermanentHealthFactor(player) : 0.0;
     float participation = GetParticipationFactor(player);
 
-    char weaponLabel[64];
+    char weaponLabel[96];
     int weaponWeight = 1;
     bool blocked = false;
-    GetWeaponInfoLabel(player, language, weaponLabel, sizeof(weaponLabel), weaponWeight, blocked);
+    GetWeaponInfoLabel(player, recipient, weaponLabel, sizeof(weaponLabel), weaponWeight, blocked);
 
     float rawBonus = combinedHealth * float(weaponWeight);
     float bonus = rawBonus > BONUS_THRESHOLD ? rawBonus : 0.0;
     float nextPoint = blocked || !IsActiveHumanSurvivor(player) ? 0.0 : 1.0 + bonus;
 
+    char healthText[32];
+    FormatEx(healthText, sizeof(healthText), "%.2f", health);
+    char participationText[32];
+    FormatEx(participationText, sizeof(participationText), "%.0f%%", participation * 100.0);
+
     if (blocked)
     {
-        switch (language)
-        {
-            case RankLanguage_Portuguese:
-                CPrintToChatEx(recipient, player, "{teamcolor}%N{default} %d HP = x%.2f | %s = bloqueado | participação %.0f%%", player, RoundToNearest(health * 100.0), health, weaponLabel, participation * 100.0);
-            case RankLanguage_Spanish:
-                CPrintToChatEx(recipient, player, "{teamcolor}%N{default} %d HP = x%.2f | %s = bloqueado | participación %.0f%%", player, RoundToNearest(health * 100.0), health, weaponLabel, participation * 100.0);
-            default:
-                CPrintToChatEx(recipient, player, "{teamcolor}%N{default} %d HP = x%.2f | %s = blocked | participation %.0f%%", player, RoundToNearest(health * 100.0), health, weaponLabel, participation * 100.0);
-        }
+        RankChat(recipient, player, "\x03%N\x01 %T", player, "Rank_BountyBlocked", recipient, RoundToNearest(health * 100.0), healthText, weaponLabel, participationText);
         return;
     }
 
-    switch (language)
-    {
-        case RankLanguage_Portuguese:
-            CPrintToChatEx(recipient, player, "{teamcolor}%N{default} %d HP = x%.2f | %s = x%d | próximo Point %.2f | participação %.0f%%", player, RoundToNearest(health * 100.0), health, weaponLabel, weaponWeight, nextPoint, participation * 100.0);
-        case RankLanguage_Spanish:
-            CPrintToChatEx(recipient, player, "{teamcolor}%N{default} %d HP = x%.2f | %s = x%d | próximo Point %.2f | participación %.0f%%", player, RoundToNearest(health * 100.0), health, weaponLabel, weaponWeight, nextPoint, participation * 100.0);
-        default:
-            CPrintToChatEx(recipient, player, "{teamcolor}%N{default} %d HP = x%.2f | %s = x%d | next Point %.2f | participation %.0f%%", player, RoundToNearest(health * 100.0), health, weaponLabel, weaponWeight, nextPoint, participation * 100.0);
-    }
+    char pointText[32];
+    FormatEx(pointText, sizeof(pointText), "%.2f", nextPoint);
+    RankChat(recipient, player, "\x03%N\x01 %T", player, "Rank_BountyPlayer", recipient, RoundToNearest(health * 100.0), healthText, weaponLabel, weaponWeight, pointText, participationText);
 }
 
 public Action Command_Rank(int client, int args)
@@ -1397,7 +1399,6 @@ public Action Command_Rank(int client, int args)
     }
 
     UpdateClockState();
-    ShowBountyInfo(client);
     ShowRankPanel(client);
     return Plugin_Handled;
 }
@@ -1416,21 +1417,18 @@ public Action Command_RankMenu(int client, int args)
 
 void ShowRankPanel(int client)
 {
-    RankLanguage language = GetRankLanguage(client);
+
     Panel panel = new Panel();
 
-    switch (language)
-    {
-        case RankLanguage_Portuguese: panel.SetTitle("RBS Rank - jogadores atuais");
-        case RankLanguage_Spanish: panel.SetTitle("RBS Rank - jugadores actuales");
-        default: panel.SetTitle("RBS Rank - current players");
-    }
+    char title[192];
+    FormatEx(title, sizeof(title), "%T", "Rank_CurrentPlayers", client);
+    panel.SetTitle(title);
 
     int myRank = RBSPData_GetRank(client);
     int myPoints = RBSPData_GetPoints(client);
 
-    char line[192];
-    FormatRankSummaryLine(myRank, myPoints, language, line, sizeof(line), true);
+    char line[384];
+    FormatRankSummaryLine(myRank, myPoints, client, line, sizeof(line), true);
     panel.DrawText(line);
     panel.DrawText(" ");
 
@@ -1458,38 +1456,85 @@ void ShowRankPanel(int client)
         GetClientName(player, safeName, sizeof(safeName));
         SanitizePanelText(safeName, sizeof(safeName));
 
+        char bonusText[32];
+        FormatEx(bonusText, sizeof(bonusText), "%.2f", bonus);
+
         if (rank == RBS_PDATA_RANK_UNAVAILABLE)
         {
             if (points == RBS_PDATA_POINTS_UNAVAILABLE)
             {
-                FormatEx(line, sizeof(line), "%s | rank -- | bonus %.2f", safeName, bonus);
+                FormatEx(line, sizeof(line), "%T", "Rank_RosterNoRankNoPoints", client, safeName, bonusText);
             }
             else
             {
-                FormatEx(line, sizeof(line), "%s | rank -- | %d pts | bonus %.2f", safeName, points, bonus);
+                FormatEx(line, sizeof(line), "%T", "Rank_RosterNoRank", client, safeName, points, bonusText);
             }
         }
         else if (points == RBS_PDATA_POINTS_UNAVAILABLE)
         {
-            FormatEx(line, sizeof(line), "#%d %s | bonus %.2f", rank, safeName, bonus);
+            FormatEx(line, sizeof(line), "%T", "Rank_RosterNoPoints", client, rank, safeName, bonusText);
         }
         else
         {
-            FormatEx(line, sizeof(line), "#%d %s | %d pts | bonus %.2f", rank, safeName, points, bonus);
+            FormatEx(line, sizeof(line), "%T", "Rank_RosterFull", client, rank, safeName, points, bonusText);
         }
 
         panel.DrawText(line);
     }
 
-    switch (language)
+    // Keep the current-player roster at the top, then expose every action from
+    // the legacy rank menu directly below it. Panel selectable keys are assigned
+    // in DrawItem order: Rank=1, Bounty=2, Other Players=3, Top 10=4, Close=5.
+    panel.DrawText(" ");
+    FormatEx(line, sizeof(line), "%T", "Rank_AvailableOptions", client);
+    panel.DrawText(line);
+
+    FormatEx(line, sizeof(line), "%T", "Rank_MenuRank", client);
+    panel.DrawItem(line);
+    FormatEx(line, sizeof(line), "%T", "Rank_MenuBounty", client);
+    panel.DrawItem(line);
+    FormatEx(line, sizeof(line), "%T", "Rank_OtherPlayers", client);
+    panel.DrawItem(line);
+    FormatEx(line, sizeof(line), "%T", "Rank_MenuTop10", client);
+    panel.DrawItem(line);
+    FormatEx(line, sizeof(line), "%T", "Rank_Close", client);
+    panel.DrawItem(line);
+
+    panel.Send(client, RankPanelHandler, 30);
+    delete panel;
+}
+
+public int RankPanelHandler(Menu menu, MenuAction action, int client, int item)
+{
+    if (action != MenuAction_Select || !IsHumanClient(client))
     {
-        case RankLanguage_Portuguese: panel.DrawItem("Fechar");
-        case RankLanguage_Spanish: panel.DrawItem("Cerrar");
-        default: panel.DrawItem("Close");
+        return 0;
     }
 
-    panel.Send(client, PanelHandler_CloseOnly, 30);
-    delete panel;
+    switch (item)
+    {
+        case 1:
+        {
+            UpdateClockState();
+            ShowRankPanel(client);
+        }
+        case 2:
+        {
+            UpdateClockState();
+            ShowBountyInfo(client);
+        }
+        case 3:
+        {
+            g_bOtherPlayersReturnToMainPanel[client] = true;
+            ShowOtherPlayersRankMenu(client);
+        }
+        case 4:
+        {
+            Command_Top10(client, 0);
+        }
+    }
+
+    return 0;
 }
 
 
@@ -1500,36 +1545,18 @@ void ShowRankMenu(int client)
         return;
     }
 
-    RankLanguage language = GetRankLanguage(client);
     Menu menu = new Menu(RankMenuHandler);
 
-    switch (language)
-    {
-        case RankLanguage_Portuguese:
-        {
-            menu.SetTitle("RBS Rank");
-            menu.AddItem("rank", "Rank");
-            menu.AddItem("bounty", "Bounty");
-            menu.AddItem("players", "Rank de outros jogadores");
-            menu.AddItem("top10", "Top 10");
-        }
-        case RankLanguage_Spanish:
-        {
-            menu.SetTitle("RBS Rank");
-            menu.AddItem("rank", "Rango");
-            menu.AddItem("bounty", "Bounty");
-            menu.AddItem("players", "Rango de otros jugadores");
-            menu.AddItem("top10", "Top 10");
-        }
-        default:
-        {
-            menu.SetTitle("RBS Rank");
-            menu.AddItem("rank", "Rank");
-            menu.AddItem("bounty", "Bounty");
-            menu.AddItem("players", "Other players' rank");
-            menu.AddItem("top10", "Top 10");
-        }
-    }
+    menu.SetTitle("RBS Rank");
+    char label[192];
+    FormatEx(label, sizeof(label), "%T", "Rank_MenuRank", client);
+    menu.AddItem("rank", label);
+    FormatEx(label, sizeof(label), "%T", "Rank_MenuBounty", client);
+    menu.AddItem("bounty", label);
+    FormatEx(label, sizeof(label), "%T", "Rank_OtherPlayers", client);
+    menu.AddItem("players", label);
+    FormatEx(label, sizeof(label), "%T", "Rank_MenuTop10", client);
+    menu.AddItem("top10", label);
 
     menu.ExitButton = true;
     menu.Display(client, 30);
@@ -1562,6 +1589,7 @@ public int RankMenuHandler(Menu menu, MenuAction action, int client, int item)
     }
     else if (StrEqual(info, "players", false))
     {
+        g_bOtherPlayersReturnToMainPanel[client] = false;
         ShowOtherPlayersRankMenu(client);
     }
     else if (StrEqual(info, "top10", false))
@@ -1579,15 +1607,9 @@ void ShowOtherPlayersRankMenu(int client)
         return;
     }
 
-    RankLanguage language = GetRankLanguage(client);
     Menu menu = new Menu(OtherPlayersRankMenuHandler);
 
-    switch (language)
-    {
-        case RankLanguage_Portuguese: menu.SetTitle("Rank de outros jogadores");
-        case RankLanguage_Spanish: menu.SetTitle("Rango de otros jugadores");
-        default: menu.SetTitle("Other players' rank");
-    }
+    menu.SetTitle("%T", "Rank_OtherPlayers", client);
 
     int count = 0;
 
@@ -1605,7 +1627,7 @@ void ShowOtherPlayersRankMenu(int client)
         GetClientName(player, playerName, sizeof(playerName));
         SanitizePanelText(playerName, sizeof(playerName));
 
-        char display[128];
+        char display[256];
         int rank = RBSPData_GetRank(player);
         int points = RBSPData_GetPoints(player);
 
@@ -1615,7 +1637,7 @@ void ShowOtherPlayersRankMenu(int client)
         }
         else if (rank == RBS_PDATA_RANK_UNAVAILABLE)
         {
-            FormatEx(display, sizeof(display), "%s | %d pts", playerName, points);
+            FormatEx(display, sizeof(display), "%T", "Rank_OtherNoRank", client, playerName, points);
         }
         else if (points == RBS_PDATA_POINTS_UNAVAILABLE)
         {
@@ -1623,7 +1645,7 @@ void ShowOtherPlayersRankMenu(int client)
         }
         else
         {
-            FormatEx(display, sizeof(display), "#%d %s | %d pts", rank, playerName, points);
+            FormatEx(display, sizeof(display), "%T", "Rank_OtherFull", client, rank, playerName, points);
         }
 
         menu.AddItem(info, display);
@@ -1634,17 +1656,16 @@ void ShowOtherPlayersRankMenu(int client)
     {
         delete menu;
 
-        switch (language)
-        {
-            case RankLanguage_Portuguese:
-                CPrintToChat(client, "\x05[RBS RANK]\x01 Não há outros jogadores conectados.");
-            case RankLanguage_Spanish:
-                CPrintToChat(client, "\x05[RBS RANK]\x01 No hay otros jugadores conectados.");
-            default:
-                CPrintToChat(client, "\x05[RBS RANK]\x01 There are no other players connected.");
-        }
+        RankChat(client, 0, "\x05[RBS RANK]\x01 %T", "Rank_NoOtherPlayers", client);
 
-        ShowRankMenu(client);
+        if (g_bOtherPlayersReturnToMainPanel[client])
+        {
+            ShowRankPanel(client);
+        }
+        else
+        {
+            ShowRankMenu(client);
+        }
         return;
     }
 
@@ -1668,7 +1689,15 @@ public int OtherPlayersRankMenuHandler(Menu menu, MenuAction action, int client,
 
     if (action == MenuAction_Cancel && item == MenuCancel_ExitBack)
     {
-        ShowRankMenu(client);
+        if (g_bOtherPlayersReturnToMainPanel[client])
+        {
+            UpdateClockState();
+            ShowRankPanel(client);
+        }
+        else
+        {
+            ShowRankMenu(client);
+        }
         return 0;
     }
 
@@ -1683,17 +1712,9 @@ public int OtherPlayersRankMenuHandler(Menu menu, MenuAction action, int client,
     int target = GetClientOfUserId(StringToInt(info));
     if (!IsHumanClient(target))
     {
-        RankLanguage language = GetRankLanguage(client);
 
-        switch (language)
-        {
-            case RankLanguage_Portuguese:
-                CPrintToChat(client, "\x05[RBS RANK]\x01 Esse jogador não está mais conectado.");
-            case RankLanguage_Spanish:
-                CPrintToChat(client, "\x05[RBS RANK]\x01 Ese jugador ya no está conectado.");
-            default:
-                CPrintToChat(client, "\x05[RBS RANK]\x01 That player is no longer connected.");
-        }
+
+        RankChat(client, 0, "\x05[RBS RANK]\x01 %T", "Rank_PlayerDisconnected", client);
 
         ShowOtherPlayersRankMenu(client);
         return 0;
@@ -1710,27 +1731,21 @@ void ShowSelectedPlayerRankPanel(int client, int target)
         return;
     }
 
-    RankLanguage language = GetRankLanguage(client);
     Panel panel = new Panel();
 
     char targetName[MAX_NAME_LENGTH];
     GetClientName(target, targetName, sizeof(targetName));
     SanitizePanelText(targetName, sizeof(targetName));
 
-    char title[160];
-    switch (language)
-    {
-        case RankLanguage_Portuguese: FormatEx(title, sizeof(title), "Rank de %s", targetName);
-        case RankLanguage_Spanish: FormatEx(title, sizeof(title), "Rango de %s", targetName);
-        default: FormatEx(title, sizeof(title), "%s's rank", targetName);
-    }
+    char title[256];
+    FormatEx(title, sizeof(title), "%T", "Rank_PlayerTitle", client, targetName);
     panel.SetTitle(title);
 
     int rank = RBSPData_GetRank(target);
     int points = RBSPData_GetPoints(target);
 
-    char line[192];
-    FormatRankSummaryLine(rank, points, language, line, sizeof(line), false);
+    char line[256];
+    FormatRankSummaryLine(rank, points, client, line, sizeof(line), false);
     panel.DrawText(line);
 
     float participation = GetParticipationFactor(target);
@@ -1741,66 +1756,30 @@ void ShowSelectedPlayerRankPanel(int client, int target)
         reduction = 1.0;
     }
 
-    switch (language)
-    {
-        case RankLanguage_Portuguese:
-        {
-            FormatEx(line, sizeof(line), "Participação atual: %.0f%%", participation * 100.0);
-            panel.DrawText(line);
-            FormatEx(line, sizeof(line), "Redução atual do pagamento: %.0f%%", reduction * 100.0);
-            panel.DrawText(line);
-            panel.DrawItem("Fechar");
-        }
-        case RankLanguage_Spanish:
-        {
-            FormatEx(line, sizeof(line), "Participación actual: %.0f%%", participation * 100.0);
-            panel.DrawText(line);
-            FormatEx(line, sizeof(line), "Reducción actual del pago: %.0f%%", reduction * 100.0);
-            panel.DrawText(line);
-            panel.DrawItem("Cerrar");
-        }
-        default:
-        {
-            FormatEx(line, sizeof(line), "Current participation: %.0f%%", participation * 100.0);
-            panel.DrawText(line);
-            FormatEx(line, sizeof(line), "Current payout reduction: %.0f%%", reduction * 100.0);
-            panel.DrawText(line);
-            panel.DrawItem("Close");
-        }
-    }
+    char participationText[32];
+    FormatEx(participationText, sizeof(participationText), "%.0f%%", participation * 100.0);
+    char reductionText[32];
+    FormatEx(reductionText, sizeof(reductionText), "%.0f%%", reduction * 100.0);
+    FormatEx(line, sizeof(line), "%T", "Rank_Participation", client, participationText);
+    panel.DrawText(line);
+    FormatEx(line, sizeof(line), "%T", "Rank_PayoutReduction", client, reductionText);
+    panel.DrawText(line);
+    FormatEx(line, sizeof(line), "%T", "Rank_Close", client);
+    panel.DrawItem(line);
 
     panel.Send(client, PanelHandler_CloseOnly, 30);
     delete panel;
 }
 
-void FormatRankSummaryLine(int rank, int points, RankLanguage language, char[] buffer, int maxlen, bool self)
+void FormatRankSummaryLine(int rank, int points, int recipient, char[] buffer, int maxlen, bool self)
 {
     if (rank == RBS_PDATA_RANK_UNAVAILABLE || points == RBS_PDATA_POINTS_UNAVAILABLE)
     {
-        switch (language)
-        {
-            case RankLanguage_Portuguese: strcopy(buffer, maxlen, self ? "Seu rank ainda não está disponível." : "Rank indisponível.");
-            case RankLanguage_Spanish: strcopy(buffer, maxlen, self ? "Tu rango todavía no está disponible." : "Rango no disponible.");
-            default: strcopy(buffer, maxlen, self ? "Your rank is not available yet." : "Rank unavailable.");
-        }
+        FormatEx(buffer, maxlen, "%T", self ? "Rank_SelfUnavailable" : "Rank_Unavailable", recipient);
         return;
     }
 
-    switch (language)
-    {
-        case RankLanguage_Portuguese:
-        {
-            FormatEx(buffer, maxlen, self ? "Seu rank: #%d | %d pontos" : "Rank: #%d | %d pontos", rank, points);
-        }
-        case RankLanguage_Spanish:
-        {
-            FormatEx(buffer, maxlen, self ? "Tu rango: #%d | %d puntos" : "Rango: #%d | %d puntos", rank, points);
-        }
-        default:
-        {
-            FormatEx(buffer, maxlen, self ? "Your rank: #%d | %d points" : "Rank: #%d | %d points", rank, points);
-        }
-    }
+    FormatEx(buffer, maxlen, "%T", self ? "Rank_SelfSummary" : "Rank_PlayerSummary", recipient, rank, points);
 }
 
 public int PanelHandler_CloseOnly(Menu menu, MenuAction action, int param1, int param2)
@@ -1851,19 +1830,15 @@ public void Query_Top10(Database db, DBResultSet results, const char[] error, an
         return;
     }
 
-    RankLanguage language = GetRankLanguage(client);
     Panel panel = new Panel();
 
-    switch (language)
-    {
-        case RankLanguage_Portuguese: panel.SetTitle("Top 10 Jogadores");
-        case RankLanguage_Spanish: panel.SetTitle("Top 10 Jugadores");
-        default: panel.SetTitle("Top 10 Players");
-    }
+    char title[192];
+    FormatEx(title, sizeof(title), "%T", "Rank_Top10Title", client);
+    panel.SetTitle(title);
 
     int position = 0;
     char name[MAX_NAME_LENGTH];
-    char line[160];
+    char line[256];
 
     while (results.FetchRow())
     {
@@ -1873,16 +1848,12 @@ public void Query_Top10(Database db, DBResultSet results, const char[] error, an
         SanitizePanelText(name, sizeof(name));
         int points = results.FetchInt(1);
 
-        FormatEx(line, sizeof(line), "#%d %s (%d pts)", position, name, points);
+        FormatEx(line, sizeof(line), "%T", "Rank_Top10Row", client, position, name, points);
         panel.DrawItem(line);
     }
 
-    switch (language)
-    {
-        case RankLanguage_Portuguese: panel.DrawItem("Fechar");
-        case RankLanguage_Spanish: panel.DrawItem("Cerrar");
-        default: panel.DrawItem("Close");
-    }
+    FormatEx(line, sizeof(line), "%T", "Rank_Close", client);
+    panel.DrawItem(line);
 
     panel.Send(client, PanelHandler_CloseOnly, 30);
     delete panel;
@@ -1891,10 +1862,7 @@ public void Query_Top10(Database db, DBResultSet results, const char[] error, an
 void BroadcastPayoutRoster(
     float squadPayout,
     float healthMultiplier,
-    float timeReduction,
-    int tickrate,
-    float tickrateReduction,
-    float tickrateWeight)
+    float timeReduction)
 {
     char separator[CHAT_SEPARATOR_LENGTH + 1];
     BuildSeparator(separator, sizeof(separator));
@@ -1909,47 +1877,39 @@ void BroadcastPayoutRoster(
             continue;
         }
 
-        RankLanguage language = GetRankLanguage(recipient);
 
-        switch (language)
-        {
-            case RankLanguage_Portuguese:
-            {
-                CPrintToChat(recipient, "\x05[RBS RANK]\x01 Payout: bounty \x04%.1f\x01 × vida \x04%s\x01 (x%.2f), redução de tempo \x04%.1f%%\x01.", g_fBounty, healthExpression, healthMultiplier, timeReduction * 100.0);
-                CPrintToChat(recipient, "\x05[RBS RANK]\x01 Tickrate: \x04%d\x01 | redução \x04%.0f%%\x01 | peso \x04x%.2f\x01.", tickrate, tickrateReduction * 100.0, tickrateWeight);
-                CPrintToChat(recipient, "\x05[RBS RANK]\x01 Squad payout: \x04%.1f\x01 pontos.", squadPayout);
-            }
-            case RankLanguage_Spanish:
-            {
-                CPrintToChat(recipient, "\x05[RBS RANK]\x01 Payout: bounty \x04%.1f\x01 × vida \x04%s\x01 (x%.2f), reducción de tiempo \x04%.1f%%\x01.", g_fBounty, healthExpression, healthMultiplier, timeReduction * 100.0);
-                CPrintToChat(recipient, "\x05[RBS RANK]\x01 Tickrate: \x04%d\x01 | reducción \x04%.0f%%\x01 | peso \x04x%.2f\x01.", tickrate, tickrateReduction * 100.0, tickrateWeight);
-                CPrintToChat(recipient, "\x05[RBS RANK]\x01 Squad payout: \x04%.1f\x01 puntos.", squadPayout);
-            }
-            default:
-            {
-                CPrintToChat(recipient, "\x05[RBS RANK]\x01 Payout: bounty \x04%.1f\x01 × health \x04%s\x01 (x%.2f), time reduction \x04%.1f%%\x01.", g_fBounty, healthExpression, healthMultiplier, timeReduction * 100.0);
-                CPrintToChat(recipient, "\x05[RBS RANK]\x01 Tickrate: \x04%d\x01 | reduction \x04%.0f%%\x01 | weight \x04x%.2f\x01.", tickrate, tickrateReduction * 100.0, tickrateWeight);
-                CPrintToChat(recipient, "\x05[RBS RANK]\x01 Squad payout: \x04%.1f\x01 points.", squadPayout);
-            }
-        }
+        char bountyText[32];
+        FormatEx(bountyText, sizeof(bountyText), "%.1f", g_fBounty);
+        char healthText[32];
+        FormatEx(healthText, sizeof(healthText), "%.2f", healthMultiplier);
+        char timeText[32];
+        FormatEx(timeText, sizeof(timeText), "%.1f%%", timeReduction * 100.0);
+        char payoutText[32];
+        FormatEx(payoutText, sizeof(payoutText), "%.1f", squadPayout);
+        RankChat(recipient, 0, "\x05[RBS RANK]\x01 %T", "Rank_PayoutFormula", recipient, bountyText, healthExpression, healthText, timeText);
+        RankChat(recipient, 0, "\x05[RBS RANK]\x01 %T", "Rank_SquadPayout", recipient, payoutText);
 
-        CPrintToChat(recipient, "\x05%s\x01", separator);
+        RankChat(recipient, 0, "\x05%s\x01", separator);
 
         for (int player = 1; player <= MaxClients; player++)
         {
-            if (!IsHumanClient(player) || !g_bEverActiveThisRound[player])
+            // Include connected players with earned participation even if they
+            // are now dead, AFK, or spectating; the roster reflects the payout.
+            if (!IsHumanClient(player)
+                || !g_bEverActiveThisRound[player]
+                || g_iParticipationCount[player] <= 0)
             {
                 continue;
             }
 
-            PrintPayoutPlayerLine(recipient, player, language, squadPayout);
+            PrintPayoutPlayerLine(recipient, player, squadPayout);
         }
 
-        CPrintToChat(recipient, "\x05%s\x01", separator);
+        RankChat(recipient, 0, "\x05%s\x01", separator);
     }
 }
 
-void PrintPayoutPlayerLine(int recipient, int player, RankLanguage language, float squadPayout)
+void PrintPayoutPlayerLine(int recipient, int player, float squadPayout)
 {
     float participation = GetParticipationFactor(player);
     float reduction = g_fPlayerPayoutReduction[player];
@@ -1964,37 +1924,32 @@ void PrintPayoutPlayerLine(int recipient, int player, RankLanguage language, flo
         payout = 0.0;
     }
 
-    float health = IsActiveHumanSurvivor(player) ? GetPermanentHealthFactor(player) : 0.0;
+    float health = GetParticipationWeightedHealth(player);
 
-    char weaponLabel[64];
+    char weaponLabel[96];
     int weaponWeight = 1;
     bool blocked = false;
-    GetWeaponInfoLabel(player, language, weaponLabel, sizeof(weaponLabel), weaponWeight, blocked);
+    GetWeaponInfoLabel(player, recipient, weaponLabel, sizeof(weaponLabel), weaponWeight, blocked);
 
-    char weaponPart[96];
+    char weaponPart[192];
     if (blocked)
     {
-        switch (language)
-        {
-            case RankLanguage_Portuguese: FormatEx(weaponPart, sizeof(weaponPart), "%s bloqueado", weaponLabel);
-            case RankLanguage_Spanish: FormatEx(weaponPart, sizeof(weaponPart), "%s bloqueado", weaponLabel);
-            default: FormatEx(weaponPart, sizeof(weaponPart), "%s blocked", weaponLabel);
-        }
+        FormatEx(weaponPart, sizeof(weaponPart), "%T", "Rank_WeaponBlocked", recipient, weaponLabel);
     }
     else
     {
         FormatEx(weaponPart, sizeof(weaponPart), "%s x%d", weaponLabel, weaponWeight);
     }
 
-    switch (language)
-    {
-        case RankLanguage_Portuguese:
-            CPrintToChatEx(recipient, player, "{teamcolor}%N{default} | participação %.0f%% | HP x%.2f | %s | redução -%.0f%% | \x04%.1f pts\x01", player, participation * 100.0, health, weaponPart, reduction * 100.0, payout);
-        case RankLanguage_Spanish:
-            CPrintToChatEx(recipient, player, "{teamcolor}%N{default} | participación %.0f%% | HP x%.2f | %s | reducción -%.0f%% | \x04%.1f pts\x01", player, participation * 100.0, health, weaponPart, reduction * 100.0, payout);
-        default:
-            CPrintToChatEx(recipient, player, "{teamcolor}%N{default} | participation %.0f%% | HP x%.2f | %s | reduction -%.0f%% | \x04%.1f pts\x01", player, participation * 100.0, health, weaponPart, reduction * 100.0, payout);
-    }
+    char participationText[32];
+    FormatEx(participationText, sizeof(participationText), "%.0f%%", participation * 100.0);
+    char healthText[32];
+    FormatEx(healthText, sizeof(healthText), "%.2f", health);
+    char reductionText[32];
+    FormatEx(reductionText, sizeof(reductionText), "%.0f%%", reduction * 100.0);
+    char payoutText[32];
+    FormatEx(payoutText, sizeof(payoutText), "%.1f", payout);
+    RankChat(recipient, player, "\x03%N\x01 %T", player, "Rank_PayoutPlayer", recipient, participationText, healthText, weaponPart, reductionText, payoutText);
 }
 
 void BuildActiveHealthExpression(char[] buffer, int maxlen)
@@ -2023,22 +1978,51 @@ void BuildActiveHealthExpression(char[] buffer, int maxlen)
 
 void BuildFinalHealthExpression(char[] buffer, int maxlen)
 {
-    BuildActiveHealthExpression(buffer, maxlen);
+    buffer[0] = '\0';
+    int count = 0;
+
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!IsHumanClient(client)
+            || !g_bEverActiveThisRound[client]
+            || g_iParticipationCount[client] <= 0)
+        {
+            continue;
+        }
+
+        float health = GetPayoutHealthFactor(client);
+        float participation = GetParticipationFactor(client);
+        if (health <= 0.0 || participation <= 0.0)
+        {
+            continue;
+        }
+
+        char part[48];
+        FormatEx(
+            part,
+            sizeof(part),
+            "%s%.2f × %.0f%%",
+            count > 0 ? " + " : "",
+            health,
+            participation * 100.0);
+        StrCat(buffer, maxlen, part);
+        count++;
+    }
+
+    if (count == 0)
+    {
+        strcopy(buffer, maxlen, "0.00");
+    }
 }
 
-void GetWeaponInfoLabel(int client, RankLanguage language, char[] buffer, int maxlen, int &weight, bool &blocked)
+void GetWeaponInfoLabel(int client, int recipient, char[] buffer, int maxlen, int &weight, bool &blocked)
 {
     blocked = HasSpecialAmmoLoadedForDisplay(client);
 
     if (blocked)
     {
         weight = 1;
-        switch (language)
-        {
-            case RankLanguage_Portuguese: strcopy(buffer, maxlen, "munição especial");
-            case RankLanguage_Spanish: strcopy(buffer, maxlen, "munición especial");
-            default: strcopy(buffer, maxlen, "special ammo");
-        }
+        FormatEx(buffer, maxlen, "%T", "Rank_SpecialAmmo", recipient);
         return;
     }
 
@@ -2071,22 +2055,12 @@ void GetWeaponInfoLabel(int client, RankLanguage language, char[] buffer, int ma
         case PrimaryTier_None:
         {
             weight = 1;
-            switch (language)
-            {
-                case RankLanguage_Portuguese: strcopy(buffer, maxlen, "sem primária");
-                case RankLanguage_Spanish: strcopy(buffer, maxlen, "sin primaria");
-                default: strcopy(buffer, maxlen, "no primary");
-            }
+            FormatEx(buffer, maxlen, "%T", "Rank_NoPrimary", recipient);
         }
         default:
         {
             weight = 1;
-            switch (language)
-            {
-                case RankLanguage_Portuguese: strcopy(buffer, maxlen, "outra arma");
-                case RankLanguage_Spanish: strcopy(buffer, maxlen, "otra arma");
-                default: strcopy(buffer, maxlen, "other weapon");
-            }
+            FormatEx(buffer, maxlen, "%T", "Rank_OtherWeapon", recipient);
         }
     }
 }
@@ -2150,42 +2124,60 @@ void BuildSeparator(char[] buffer, int maxlen)
     buffer[length] = '\0';
 }
 
-RankLanguage GetRankLanguage(int client)
-{
-    if (!IsHumanClient(client))
-    {
-        return RankLanguage_English;
-    }
 
-    char code[16];
-    char name[64];
-    GetLanguageInfo(GetClientLanguage(client), code, sizeof(code), name, sizeof(name));
-
-    if (StrEqual(code, "pt", false) || StrContains(code, "pt-", false) == 0)
-    {
-        return RankLanguage_Portuguese;
-    }
-
-    if (StrEqual(code, "es", false) || StrContains(code, "es-", false) == 0)
-    {
-        return RankLanguage_Spanish;
-    }
-
-    return RankLanguage_English;
-}
 
 void PrintDatabaseUnavailable(int client)
 {
-    RankLanguage language = GetRankLanguage(client);
 
-    switch (language)
+
+    RankChat(client, 0, "\x05[RBS RANK]\x01 %T", "Rank_DatabaseUnavailable", client);
+}
+
+
+// All Rank chat is already localized. Send directly through the installed
+// MultiColors hook-bypassing path, including system lines and separators.
+void RankChat(int recipient, int author, const char[] format, any ...)
+{
+    if (!IsHumanClient(recipient)) return;
+
+    char message[1024];
+    VFormat(message, sizeof(message), format, 4);
+    ReplaceString(message, sizeof(message), "{green}", "\x04");
+    ReplaceString(message, sizeof(message), "{default}", "\x01");
+
+    // Keep the original color state when a long localized message needs
+    // more than one packet. Never split a UTF-8 code point.
+    int length = strlen(message);
+    int offset = 0;
+    char color = '\x01';
+    while (offset < length)
     {
-        case RankLanguage_Portuguese:
-            CPrintToChat(client, "\x05[RBS RANK]\x01 O banco de rank não está disponível agora.");
-        case RankLanguage_Spanish:
-            CPrintToChat(client, "\x05[RBS RANK]\x01 La base de datos de rango no está disponible ahora.");
-        default:
-            CPrintToChat(client, "\x05[RBS RANK]\x01 The rank database is not available right now.");
+        char packet[MAX_MESSAGE_LENGTH];
+        int written = 0;
+        packet[written++] = '\x01';
+        if (color != '\x01') packet[written++] = color;
+        int available = sizeof(packet) - written - 1;
+        int end = offset + available;
+        if (end > length) end = length;
+        if (end < length)
+        {
+            while (end > offset && (message[end] & 0xC0) == 0x80) end--;
+            int space = end;
+            while (space > offset && message[space] != ' ') space--;
+            if (space > offset + available / 2) end = space;
+        }
+        if (end <= offset) break;
+
+        for (int i = offset; i < end; i++)
+        {
+            char c = message[i];
+            packet[written++] = c;
+            if (c == '\x01' || c == '\x03' || c == '\x04' || c == '\x05') color = c;
+        }
+        packet[written] = '\0';
+        C_SayText2(recipient, author, packet);
+        offset = end;
+        while (offset < length && message[offset] == ' ') offset++;
     }
 }
 

@@ -1,0 +1,36 @@
+"Phrases"
+{
+    "FF_KickReason"
+    {
+        "#format"   "{1:d}"
+        "en"          "Kicked for friendly fire. A {1}-minute ban has been requested."
+        "pt"          "Expulso por fogo amigo. Banimento de {1} minutos solicitado."
+        "pt_p"        "Expulso por fogo amigo. Foi solicitado um banimento de {1} minutos."
+        "es"          "Expulsado por fuego amigo. Bloqueo de {1} minutos solicitado."
+        "las"         "Expulsado por fuego amigo. Se solicitó un bloqueo de {1} minutos."
+        "ru"          "Вы исключены за огонь по своим. Запрошена блокировка на {1} мин."
+        "chi"         "因友军伤害被踢出。已申请封禁 {1} 分钟。"
+        "zho"         "因友軍傷害被踢出。已申請封鎖 {1} 分鐘。"
+        "de"          "Wegen Teambeschusses gekickt. Eine Sperre von {1} Minuten wurde beantragt."
+        "fr"          "Expulsé pour tir allié. Un bannissement de {1} minutes a été demandé."
+        "jp"          "フレンドリーファイアによりキックされました。{1}分間のBANが申請されました。"
+        "ko"          "아군 공격으로 강제 퇴장되었습니다. {1}분간 접속 금지가 요청되었습니다."
+    }
+
+    "FF_BanConfirmed"
+    {
+        "#format"   "{1:s},{2:s}"
+        "en"          "{1}: {2}-minute friendly-fire ban."
+        "pt"          "{1}: banimento de {2} minutos por fogo amigo."
+        "pt_p"        "{1}: banimento de {2} minutos por fogo amigo."
+        "es"          "{1}: bloqueo de {2} minutos por fuego amigo."
+        "las"         "{1}: bloqueo de {2} minutos por fuego amigo."
+        "ru"          "{1}: блокировка на {2} мин. за огонь по своим."
+        "chi"         "{1}：因友军伤害被封禁 {2} 分钟。"
+        "zho"         "{1}：因友軍傷害被封鎖 {2} 分鐘。"
+        "de"          "{1}: {2} Minuten Sperre wegen Teambeschusses."
+        "fr"          "{1} : bannissement de {2} minutes pour tir allié."
+        "jp"          "{1}：フレンドリーファイアにより{2}分間BAN。"
+        "ko"          "{1}: 아군 공격으로 {2}분간 접속 금지."
+    }
+}

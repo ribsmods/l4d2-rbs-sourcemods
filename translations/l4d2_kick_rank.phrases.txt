@@ -1,0 +1,56 @@
+"Phrases"
+{
+    "KickRank_NonMember_Chat"
+    {
+        "#format"   "{1:s},{2:s}"
+        "en"        "{olive}VOTEKICK BLOCKED:{default} {teamcolor}{1}{default} is not a group member, while {teamcolor}{2}{default} is a member."
+        "pt"        "{olive}VOTEKICK BLOQUEADO:{default} {teamcolor}{1}{default} não é membro do grupo, enquanto {teamcolor}{2}{default} é membro."
+        "pt-br"     "{olive}VOTEKICK BLOQUEADO:{default} {teamcolor}{1}{default} não é membro do grupo, enquanto {teamcolor}{2}{default} é membro."
+        "es"        "{olive}VOTEKICK BLOQUEADO:{default} {teamcolor}{1}{default} no es miembro del grupo, mientras que {teamcolor}{2}{default} sí es miembro."
+    }
+
+    "KickRank_NonMember_Hint"
+    {
+        "#format"   "{1:s},{2:s}"
+        "en"        "VOTEKICK BLOCKED: {1} is not a group member, while {2} is a member."
+        "pt"        "VOTEKICK BLOQUEADO: {1} não é membro do grupo, enquanto {2} é membro."
+        "pt-br"     "VOTEKICK BLOQUEADO: {1} não é membro do grupo, enquanto {2} é membro."
+        "es"        "VOTEKICK BLOQUEADO: {1} no es miembro del grupo, mientras que {2} sí es miembro."
+    }
+
+    "KickRank_HigherRank_Chat"
+    {
+        "#format"   "{1:s},{2:s}"
+        "en"        "{olive}VOTEKICK BLOCKED:{default} {teamcolor}{1}{default} has a lower rank position than {teamcolor}{2}{default}."
+        "pt"        "{olive}VOTEKICK BLOQUEADO:{default} {teamcolor}{1}{default} tem uma posição de rank menor que {teamcolor}{2}{default}."
+        "pt-br"     "{olive}VOTEKICK BLOQUEADO:{default} {teamcolor}{1}{default} tem uma posição de rank menor que {teamcolor}{2}{default}."
+        "es"        "{olive}VOTEKICK BLOQUEADO:{default} {teamcolor}{1}{default} tiene una posición de rango menor que {teamcolor}{2}{default}."
+    }
+
+    "KickRank_HigherRank_Hint"
+    {
+        "#format"   "{1:s},{2:s}"
+        "en"        "VOTEKICK BLOCKED: {1} has a lower rank position than {2}."
+        "pt"        "VOTEKICK BLOQUEADO: {1} tem uma posição de rank menor que {2}."
+        "pt-br"     "VOTEKICK BLOQUEADO: {1} tem uma posição de rank menor que {2}."
+        "es"        "VOTEKICK BLOQUEADO: {1} tiene una posición de rango menor que {2}."
+    }
+
+    "KickRank_UnknownRank_Chat"
+    {
+        "#format"   "{1:s},{2:s}"
+        "en"        "{olive}VOTEKICK BLOCKED:{default} Could not verify the rank positions for {teamcolor}{1}{default} and {teamcolor}{2}{default} yet."
+        "pt"        "{olive}VOTEKICK BLOQUEADO:{default} Ainda não foi possível verificar as posições de rank de {teamcolor}{1}{default} e {teamcolor}{2}{default}."
+        "pt-br"     "{olive}VOTEKICK BLOQUEADO:{default} Ainda não foi possível verificar as posições de rank de {teamcolor}{1}{default} e {teamcolor}{2}{default}."
+        "es"        "{olive}VOTEKICK BLOQUEADO:{default} Todavía no se pudieron verificar las posiciones de rango de {teamcolor}{1}{default} y {teamcolor}{2}{default}."
+    }
+
+    "KickRank_UnknownRank_Hint"
+    {
+        "#format"   "{1:s},{2:s}"
+        "en"        "VOTEKICK BLOCKED: Could not verify the rank positions for {1} and {2} yet."
+        "pt"        "VOTEKICK BLOQUEADO: Ainda não foi possível verificar as posições de rank de {1} e {2}."
+        "pt-br"     "VOTEKICK BLOQUEADO: Ainda não foi possível verificar as posições de rank de {1} e {2}."
+        "es"        "VOTEKICK BLOQUEADO: Todavía no se pudieron verificar las posiciones de rango de {1} y {2}."
+    }
+}

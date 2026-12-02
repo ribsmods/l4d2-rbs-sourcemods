@@ -1,0 +1,122 @@
+// RBS MOTD v1.44 - native SourceMod localization; TAB tips are handled by the TAB panel.
+// Group hints: exactly two lines, max 70 Unicode characters per line.
+"Phrases"
+{
+    "MOTD_NonMembers"
+    {
+        "en"     "Not members:"
+        "pt"     "Não membros:"
+        "pt_p"   "Não membros:"
+        "es"     "No miembros:"
+        "las"    "No miembros:"
+        "ru"     "Не участники группы:"
+        "chi"    "非组成员："
+        "zho"    "非群組成員："
+        "de"     "Keine Gruppenmitglieder:"
+        "fr"     "Non-membres :"
+        "jp"     "グループ未加入："
+        "ko"     "그룹 미가입자:"
+    }
+
+    "MOTD_Thanks"
+    {
+        "en"     "Thank you for being a member!"
+        "pt"     "Obrigado por ser membro!"
+        "pt_p"   "Obrigado por seres membro!"
+        "es"     "¡Gracias por ser miembro!"
+        "las"    "¡Gracias por ser miembro!"
+        "ru"     "Спасибо за участие в группе!"
+        "chi"    "感谢你加入群组！"
+        "zho"    "感謝你加入群組！"
+        "de"     "Danke für deine Mitgliedschaft!"
+        "fr"     "Merci de faire partie du groupe !"
+        "jp"     "グループへの参加ありがとうございます！"
+        "ko"     "그룹에 가입해 주셔서 감사합니다!"
+    }
+
+
+    "MOTD_JoinBenefits"
+    {
+        "en"     "Join our Steam Group and enjoy some cool perks!"
+        "pt"     "Entre no nosso Grupo Steam e aproveite vantagens!"
+        "pt_p"     "Entra no nosso Grupo Steam e aproveita vantagens!"
+        "es"     "¡Únete a nuestro grupo Steam y disfruta de ventajas!"
+        "las"     "¡Únete a nuestro grupo Steam y disfruta de beneficios!"
+        "ru"     "Вступайте в нашу группу Steam и получайте бонусы!"
+        "chi"     "加入我们的 Steam 群组，享受专属福利！"
+        "zho"     "加入我們的 Steam 群組，享受專屬福利！"
+        "de"     "Tritt unserer Steam-Gruppe bei und sichere dir Vorteile!"
+        "fr"     "Rejoins notre groupe Steam et profite d’avantages !"
+        "jp"     "Steamグループに参加して特典を楽しもう！"
+        "ko"     "Steam 그룹에 가입하고 특별 혜택을 누리세요!"
+    }
+
+
+
+	"MOTD_GroupJoinHint"
+	{
+		"en"	"Join the Steam Group and grab FREE perks!\nPress Y to open in-game chat and type !gb."
+		"pt"	"Entre no Grupo Steam e ganhe perks GRÁTIS!\nPressione Y, abra o chat do jogo e digite !gb."
+		"pt_p"	"Junta-te ao Grupo Steam e ganha perks GRÁTIS!\nCarrega em Y, abre o chat do jogo e escreve !gb."
+		"es"	"¡Únete al grupo Steam y llévate perks GRATIS!\nPulsa Y, abre el chat del juego y escribe !gb."
+		"las"	"¡Únete al grupo Steam y llévate perks GRATIS!\nPulsa Y, abre el chat del juego y escribe !gb."
+		"ru"	"Вступайте в группу Steam и получайте БЕСПЛАТНЫЕ perks!\nНажмите Y, откройте игровой чат и введите !gb."
+		"chi"	"加入 Steam 群组，免费领取 perks！\n按 Y 打开游戏聊天并输入 !gb。"
+		"zho"	"加入 Steam 群組，免費領取 perks！\n按 Y 開啟遊戲聊天並輸入 !gb。"
+		"de"	"Tritt der Steam-Gruppe bei und sichere dir GRATIS-Perks!\nDrücke Y, öffne den Spielchat und gib !gb ein."
+		"fr"	"Rejoins le groupe Steam et récupère des perks GRATUITS !\nAppuie sur Y, ouvre le chat du jeu et tape !gb."
+		"jp"	"Steamグループに参加して無料perksをゲット！\nYを押してゲーム内チャットを開き、!gbと入力！"
+		"ko"	"Steam 그룹에 가입하고 무료 perks를 챙기세요!\nY를 눌러 게임 채팅을 열고 !gb를 입력하세요."
+	}
+
+    "MOTD_TestSoundSending"
+    {
+        "#format"    "{1:s}"
+        "en"     "TEST: Sending cat laugh: {yellow}{1}{default}"
+        "pt"     "TESTE: Enviando risada do gato: {yellow}{1}{default}"
+        "pt_p"   "TESTE: A enviar a gargalhada do gato: {yellow}{1}{default}"
+        "es"     "PRUEBA: Enviando risa del gato: {yellow}{1}{default}"
+        "las"    "PRUEBA: Enviando risa del gato: {yellow}{1}{default}"
+        "ru"     "ТЕСТ: Отправка звука смеха кота: {yellow}{1}{default}"
+        "chi"    "测试：发送猫笑声：{yellow}{1}{default}"
+        "zho"    "測試：傳送貓笑聲：{yellow}{1}{default}"
+        "de"     "TEST: Katzenlachen wird gesendet: {yellow}{1}{default}"
+        "fr"     "TEST : Envoi du rire du chat : {yellow}{1}{default}"
+        "jp"     "テスト：猫の笑い声を送信中：{yellow}{1}{default}"
+        "ko"     "테스트: 고양이 웃음소리 전송 중: {yellow}{1}{default}"
+    }
+
+    "MOTD_TestSoundSent"
+    {
+        "en"     "TEST: Client {yellow}play{default} command sent."
+        "pt"     "TESTE: Comando {yellow}play{default} enviado ao cliente."
+        "pt_p"   "TESTE: Comando {yellow}play{default} enviado ao cliente."
+        "es"     "PRUEBA: Comando {yellow}play{default} enviado al cliente."
+        "las"    "PRUEBA: Comando {yellow}play{default} enviado al cliente."
+        "ru"     "ТЕСТ: Клиенту отправлена команда {yellow}play{default}."
+        "chi"    "测试：已向客户端发送 {yellow}play{default} 命令。"
+        "zho"    "測試：已向用戶端傳送 {yellow}play{default} 指令。"
+        "de"     "TEST: Clientbefehl {yellow}play{default} gesendet."
+        "fr"     "TEST : Commande client {yellow}play{default} envoyée."
+        "jp"     "テスト：クライアントに {yellow}play{default} コマンドを送信しました。"
+        "ko"     "테스트: 클라이언트에 {yellow}play{default} 명령을 전송했습니다."
+    }
+
+    "MOTD_RosterPoints"
+    {
+        "#format"    "{1:d}"
+        "en"     "({olive}{1}pts{default})"
+        "pt"     "({olive}{1} pts{default})"
+        "pt_p"   "({olive}{1} pts{default})"
+        "es"     "({olive}{1} pts{default})"
+        "las"    "({olive}{1} pts{default})"
+        "ru"     "({olive}{1} очк.{default})"
+        "chi"    "({olive}{1}分{default})"
+        "zho"    "({olive}{1}分{default})"
+        "de"     "({olive}{1} Pkt.{default})"
+        "fr"     "({olive}{1} pts{default})"
+        "jp"     "({olive}{1}pt{default})"
+        "ko"     "({olive}{1}점{default})"
+    }
+
+}

@@ -1,0 +1,199 @@
+// RBS AFK v2.12 - native SourceMod localization.
+// Keep command tokens, character names, placeholders and color tags intact.
+"Phrases"
+{
+    "AFK_NoBot"
+    {
+        "en"    "No Survivor bot is available. Wait until a Survivor becomes available."
+        "pt"    "Nenhum bot sobrevivente está disponível. Espere até que um sobrevivente fique disponível."
+        "pt_p"    "Não há nenhum bot sobrevivente disponível. Espera até que fique disponível um sobrevivente."
+        "es"    "No hay ningún bot superviviente disponible. Espera hasta que haya un superviviente disponible."
+        "las"    "No hay ningún bot sobreviviente disponible. Espera hasta que haya un sobreviviente disponible."
+        "ru"    "Нет доступных ботов-выживших. Подождите, пока освободится выживший."
+        "chi"    "当前没有可接管的生还者电脑角色。请等待有生还者可供接管。"
+        "zho"    "目前沒有可接管的倖存者電腦角色。請等待有倖存者可供接管。"
+        "de"    "Kein Überlebenden-Bot ist verfügbar. Warte, bis ein Überlebender verfügbar ist."
+        "fr"    "Aucun bot survivant n’est disponible. Attends qu’un survivant se libère."
+        "jp"    "交代できる生存者ボットがいません。生存者が空くまで待ってください。"
+        "ko"    "조종할 수 있는 생존자 봇이 없습니다. 조종할 수 있는 생존자가 생길 때까지 기다리세요."
+    }
+
+    "AFK_InvalidCharacter"
+    {
+        "#format"    "{1:s}"
+        "en"    "Unknown Survivor {teamcolor}{1}{default}. Use Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis or Louis."
+        "pt"    "Sobrevivente desconhecido: {teamcolor}{1}{default}. Use Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis ou Louis."
+        "pt_p"    "Sobrevivente desconhecido: {teamcolor}{1}{default}. Usa Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis ou Louis."
+        "es"    "Superviviente desconocido: {teamcolor}{1}{default}. Usa Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis o Louis."
+        "las"    "Sobreviviente desconocido: {teamcolor}{1}{default}. Usa Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis o Louis."
+        "ru"    "Неизвестный выживший: {teamcolor}{1}{default}. Используйте Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis или Louis."
+        "chi"    "未知的生还者：{teamcolor}{1}{default}。请输入 Nick、Rochelle、Coach、Ellis、Bill、Zoey、Francis 或 Louis。"
+        "zho"    "未知的倖存者：{teamcolor}{1}{default}。請輸入 Nick、Rochelle、Coach、Ellis、Bill、Zoey、Francis 或 Louis。"
+        "de"    "Unbekannter Überlebender: {teamcolor}{1}{default}. Verwende Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis oder Louis."
+        "fr"    "Survivant inconnu : {teamcolor}{1}{default}. Utilise Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis ou Louis."
+        "jp"    "不明な生存者：{teamcolor}{1}{default}。Nick、Rochelle、Coach、Ellis、Bill、Zoey、Francis、Louis のいずれかを入力してください。"
+        "ko"    "알 수 없는 생존자: {teamcolor}{1}{default}. Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis 또는 Louis를 입력하세요."
+    }
+
+    "AFK_JoinedDead"
+    {
+        "#format"    "{1:s}"
+        "en"    "You took over dead {teamcolor}{1}{default}. Wait to be rescued."
+        "pt"    "Você assumiu o controle de {teamcolor}{1}{default} morto. Espere ser resgatado."
+        "pt_p"    "Assumiste o controlo de {teamcolor}{1}{default}, que está morto. Espera pelo resgate."
+        "es"    "Tomaste el control de {teamcolor}{1}{default} muerto. Espera a que te rescaten."
+        "las"    "Tomaste el control de {teamcolor}{1}{default}, que está muerto. Espera a que te rescaten."
+        "ru"    "Вы взяли под управление погибшего персонажа {teamcolor}{1}{default}. Дождитесь спасения."
+        "chi"    "你已接管阵亡的生还者 {teamcolor}{1}{default}。请等待救援。"
+        "zho"    "你已接管陣亡的倖存者 {teamcolor}{1}{default}。請等待救援。"
+        "de"    "Du hast den toten Charakter {teamcolor}{1}{default} übernommen. Warte auf deine Rettung."
+        "fr"    "Tu as pris le contrôle de {teamcolor}{1}{default}, qui est mort. Attends d’être secouru."
+        "jp"    "死亡した生存者 {teamcolor}{1}{default} を引き継ぎました。救助を待ってください。"
+        "ko"    "사망한 생존자 {teamcolor}{1}{default}의 조종권을 넘겨받았습니다. 구조를 기다리세요."
+    }
+
+    "AFK_TakeoverFailed"
+    {
+        "en"    "The bot takeover failed."
+        "pt"    "Não foi possível assumir o bot."
+        "pt_p"    "Não foi possível assumir o controlo do bot."
+        "es"    "No se pudo controlar el bot."
+        "las"    "No se pudo tomar el control del bot."
+        "ru"    "Не удалось взять бота под управление."
+        "chi"    "接管电脑角色失败。"
+        "zho"    "接管電腦角色失敗。"
+        "de"    "Die Bot-Übernahme ist fehlgeschlagen."
+        "fr"    "Impossible de prendre le contrôle du bot."
+        "jp"    "ボットの引き継ぎに失敗しました。"
+        "ko"    "봇의 조종권을 가져오지 못했습니다."
+    }
+
+    "AFK_DeathJoinReminder"
+    {
+        "en"    "You died. Type {yellow}!join{default} or {yellow}!j{default} to take over an available living Survivor."
+        "pt"    "Você morreu. Digite {yellow}!join{default} ou {yellow}!j{default} para assumir um Sobrevivente vivo disponível."
+        "pt_p"    "Morreste. Escreve {yellow}!join{default} ou {yellow}!j{default} para assumires um sobrevivente vivo disponível."
+        "es"    "Moriste. Escribe {yellow}!join{default} o {yellow}!j{default} para tomar el control de un superviviente vivo disponible."
+        "las"    "Moriste. Escribe {yellow}!join{default} o {yellow}!j{default} para tomar el control de un sobreviviente vivo disponible."
+        "ru"    "Вы погибли. Введите {yellow}!join{default} или {yellow}!j{default}, чтобы взять под управление доступного живого выжившего."
+        "chi"    "你已阵亡。输入 {yellow}!join{default} 或 {yellow}!j{default}，即可接管一名可用的存活生还者。"
+        "zho"    "你已陣亡。輸入 {yellow}!join{default} 或 {yellow}!j{default}，即可接管一名可用的存活倖存者。"
+        "de"    "Du bist gestorben. Gib {yellow}!join{default} oder {yellow}!j{default} ein, um einen verfügbaren lebenden Überlebenden zu übernehmen."
+        "fr"    "Tu es mort. Tape {yellow}!join{default} ou {yellow}!j{default} pour prendre le contrôle d’un survivant vivant disponible."
+        "jp"    "死亡しました。{yellow}!join{default} または {yellow}!j{default} を入力すると、操作可能な生存中の生存者に切り替えられます。"
+        "ko"    "사망했습니다. {yellow}!join{default} 또는 {yellow}!j{default}을 입력해 조종 가능한 생존 중인 생존자를 인계받으세요."
+    }
+
+    "AFK_SpectatorJoinReminder"
+    {
+        "en"    "You are a spectator. Type {yellow}!join{default} or {yellow}!j{default} to enter the game."
+        "pt"    "Você está como espectador. Digite {yellow}!join{default} ou {yellow}!j{default} para entrar no jogo."
+        "pt_p"    "Estás como espectador. Escreve {yellow}!join{default} ou {yellow}!j{default} para entrares no jogo."
+        "es"    "Estás como espectador. Escribe {yellow}!join{default} o {yellow}!j{default} para entrar en la partida."
+        "las"    "Estás como espectador. Escribe {yellow}!join{default} o {yellow}!j{default} para entrar en la partida."
+        "ru"    "Вы наблюдатель. Введите {yellow}!join{default} или {yellow}!j{default}, чтобы войти в игру."
+        "chi"    "你当前处于旁观状态。输入 {yellow}!join{default} 或 {yellow}!j{default} 加入游戏。"
+        "zho"    "你目前處於旁觀狀態。輸入 {yellow}!join{default} 或 {yellow}!j{default} 加入遊戲。"
+        "de"    "Du bist Zuschauer. Gib {yellow}!join{default} oder {yellow}!j{default} ein, um am Spiel teilzunehmen."
+        "fr"    "Tu es spectateur. Tape {yellow}!join{default} ou {yellow}!j{default} pour rejoindre la partie."
+        "jp"    "観戦中です。{yellow}!join{default} または {yellow}!j{default} を入力するとゲームに参加できます。"
+        "ko"    "관전 중입니다. {yellow}!join{default} 또는 {yellow}!j{default}을 입력해 게임에 참가하세요."
+    }
+
+    "AFK_GoAfkFirst"
+    {
+        "en"    "Use {yellow}!afk{default} or {yellow}!a{default} first before plain {yellow}!join{default} or {yellow}!j{default}."
+        "pt"    "Use {yellow}!afk{default} ou {yellow}!a{default} antes de usar {yellow}!join{default} ou {yellow}!j{default} sem personagem."
+        "pt_p"    "Usa {yellow}!afk{default} ou {yellow}!a{default} antes de {yellow}!join{default} ou {yellow}!j{default} sem personagem."
+        "es"    "Usa {yellow}!afk{default} o {yellow}!a{default} antes de {yellow}!join{default} o {yellow}!j{default} sin personaje."
+        "las"    "Usa {yellow}!afk{default} o {yellow}!a{default} antes de {yellow}!join{default} o {yellow}!j{default} sin personaje."
+        "ru"    "Для {yellow}!join{default} или {yellow}!j{default} без персонажа сначала используйте {yellow}!afk{default} или {yellow}!a{default}."
+        "chi"    "不指定角色使用 {yellow}!join{default} 或 {yellow}!j{default} 前，请先输入 {yellow}!afk{default} 或 {yellow}!a{default}。"
+        "zho"    "不指定角色使用 {yellow}!join{default} 或 {yellow}!j{default} 前，請先輸入 {yellow}!afk{default} 或 {yellow}!a{default}。"
+        "de"    "Vor {yellow}!join{default} oder {yellow}!j{default} ohne Charakter zuerst {yellow}!afk{default} oder {yellow}!a{default} nutzen."
+        "fr"    "Pour {yellow}!join{default} ou {yellow}!j{default} sans personnage, utilise d’abord {yellow}!afk{default} ou {yellow}!a{default}."
+        "jp"    "キャラ指定なしで {yellow}!join{default} / {yellow}!j{default} を使う前に、{yellow}!afk{default} / {yellow}!a{default} を入力してください。"
+        "ko"    "캐릭터 없이 {yellow}!join{default} 또는 {yellow}!j{default}를 쓰기 전에 {yellow}!afk{default} 또는 {yellow}!a{default}를 입력하세요."
+    }
+
+    "AFK_MembershipRequired"
+    {
+        "en"    "Console use of !afk or !a requires Steam group membership. Join the group and type !gb to check your status."
+        "pt"    "O uso de !afk ou !a no console exige ser membro do grupo Steam. Entre no grupo e digite !gb para verificar seu status."
+        "pt_p"    "O uso de !afk ou !a na consola exige ser membro do grupo Steam. Entra no grupo e escreve !gb para verificar o teu estado."
+        "es"    "El uso de !afk o !a en consola requiere pertenecer al grupo Steam. Únete al grupo y escribe !gb para comprobar tu estado."
+        "las"    "El uso de !afk o !a en consola requiere pertenecer al grupo Steam. Únete al grupo y escribe !gb para comprobar tu estado."
+        "ru"    "Для !afk или !a в консоли требуется членство в Steam-группе. Вступите в группу и введите !gb, чтобы проверить статус."
+        "chi"    "在控制台使用 !afk 或 !a 需要加入 Steam 群组。加入后输入 !gb 查看成员状态。"
+        "zho"    "在控制台使用 !afk 或 !a 需要加入 Steam 群組。加入後輸入 !gb 查看成員狀態。"
+        "de"    "Die Konsolennutzung von !afk oder !a erfordert eine Steam-Gruppenmitgliedschaft. Tritt der Gruppe bei und gib !gb ein, um deinen Status zu prüfen."
+        "fr"    "L’usage de !afk ou !a dans la console exige d’être membre du groupe Steam. Rejoins le groupe et tape !gb pour vérifier ton statut."
+        "jp"    "コンソールで !afk / !a を使うにはSteamグループへの参加が必要です。参加後、!gbで状態を確認してください。"
+        "ko"    "콘솔에서 !afk 또는 !a를 사용하려면 Steam 그룹 회원이어야 합니다. 그룹 가입 후 !gb로 상태를 확인하세요."
+    }
+
+    "AFK_MembershipRequiredHint"
+    {
+        "en"    "Console !afk or !a needs Steam group membership. Type !gb."
+        "pt"    "No console, !afk ou !a exige grupo Steam. Digite !gb."
+        "pt_p"    "Na consola, !afk ou !a exige grupo Steam. Escreve !gb."
+        "es"    "En consola, !afk o !a requiere grupo Steam. Usa !gb."
+        "las"    "En consola, !afk o !a requiere grupo Steam. Usa !gb."
+        "ru"    "В консоли !afk или !a требуют членства в Steam-группе. !gb"
+        "chi"    "控制台使用 !afk 或 !a 需加入 Steam 群组。输入 !gb。"
+        "zho"    "控制台使用 !afk 或 !a 需加入 Steam 群組。輸入 !gb。"
+        "de"    "Konsole: !afk oder !a erfordert Steam-Gruppenmitgliedschaft. !gb"
+        "fr"    "Console : !afk ou !a exige d’être membre du groupe Steam. !gb"
+        "jp"    "コンソールでの !afk / !a にはSteamグループ加入が必要。!gb"
+        "ko"    "콘솔에서 !afk 또는 !a 사용 시 Steam 그룹 가입 필요. !gb"
+    }
+
+    "AFK_JoinMembershipRequired"
+    {
+        "en"    "Console use of !join or !j requires Steam group membership. Join the group and type !gb to check your status."
+        "pt"    "O uso de !join ou !j no console exige ser membro do grupo Steam. Entre no grupo e digite !gb para verificar seu status."
+        "pt_p"    "O uso de !join ou !j na consola exige ser membro do grupo Steam. Entra no grupo e escreve !gb para verificar o teu estado."
+        "es"    "El uso de !join o !j en consola requiere pertenecer al grupo Steam. Únete al grupo y escribe !gb para comprobar tu estado."
+        "las"    "El uso de !join o !j en consola requiere pertenecer al grupo Steam. Únete al grupo y escribe !gb para comprobar tu estado."
+        "ru"    "Для !join или !j в консоли требуется членство в Steam-группе. Вступите в группу и введите !gb, чтобы проверить статус."
+        "chi"    "在控制台使用 !join 或 !j 需要加入 Steam 群组。加入后输入 !gb 查看成员状态。"
+        "zho"    "在控制台使用 !join 或 !j 需要加入 Steam 群組。加入後輸入 !gb 查看成員狀態。"
+        "de"    "Die Konsolennutzung von !join oder !j erfordert eine Steam-Gruppenmitgliedschaft. Tritt der Gruppe bei und gib !gb ein, um deinen Status zu prüfen."
+        "fr"    "L’usage de !join ou !j dans la console exige d’être membre du groupe Steam. Rejoins le groupe et tape !gb pour vérifier ton statut."
+        "jp"    "コンソールで !join / !j を使うにはSteamグループへの参加が必要です。参加後、!gbで状態を確認してください。"
+        "ko"    "콘솔에서 !join 또는 !j를 사용하려면 Steam 그룹 회원이어야 합니다. 그룹 가입 후 !gb로 상태를 확인하세요."
+    }
+
+    "AFK_JoinMembershipRequiredHint"
+    {
+        "en"    "Console !join or !j needs Steam group membership. Type !gb."
+        "pt"    "No console, !join ou !j exige grupo Steam. Digite !gb."
+        "pt_p"    "Na consola, !join ou !j exige grupo Steam. Escreve !gb."
+        "es"    "En consola, !join o !j requiere grupo Steam. Usa !gb."
+        "las"    "En consola, !join o !j requiere grupo Steam. Usa !gb."
+        "ru"    "В консоли !join или !j требуют членства в Steam-группе. !gb"
+        "chi"    "控制台使用 !join 或 !j 需加入 Steam 群组。输入 !gb。"
+        "zho"    "控制台使用 !join 或 !j 需加入 Steam 群組。輸入 !gb。"
+        "de"    "Konsole: !join oder !j erfordert Steam-Gruppenmitgliedschaft. !gb"
+        "fr"    "Console : !join ou !j exige d’être membre du groupe Steam. !gb"
+        "jp"    "コンソールでの !join / !j にはSteamグループ加入が必要。!gb"
+        "ko"    "콘솔에서 !join 또는 !j 사용 시 Steam 그룹 가입 필요. !gb"
+    }
+
+    "AFK_LobbyUnreserved"
+    {
+        "en"    "Lobby reservation has been removed."
+        "pt"    "A reserva do lobby foi removida."
+        "pt_p"    "A reserva do lobby foi removida."
+        "es"    "Se ha eliminado la reserva del lobby."
+        "las"    "Se eliminó la reserva del lobby."
+        "ru"    "Резервирование лобби снято."
+        "chi"    "大厅预留已解除。"
+        "zho"    "大廳保留已解除。"
+        "de"    "Die Lobby-Reservierung wurde aufgehoben."
+        "fr"    "La réservation du salon a été supprimée."
+        "jp"    "ロビーの予約が解除されました。"
+        "ko"    "로비 예약이 해제되었습니다."
+    }
+
+}

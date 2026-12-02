@@ -1,0 +1,35 @@
+"Phrases"
+{
+    "Incap_Help"
+    {
+        "en"      "Mash {yellow}JUMP{default} to stand up. Crawl with {yellow}W{default} to a bot for help."
+        "pt"      "Pule sem parar para se levantar. Rasteje com {yellow}W{default} até um bot para receber ajuda."
+        "pt_p"    "Salte sem parar para se levantar. Rasteje com {yellow}W{default} até um bot para pedir ajuda."
+        "es"      "Pulsa {yellow}SALTAR{default} sin parar para levantarte. Gatea con {yellow}W{default} hasta un bot para que te ayude."
+        "las"     "Presiona {yellow}SALTAR{default} sin parar para levantarte. Gatea con {yellow}W{default} hasta un bot para que te ayude."
+        "ru"      "Нажимайте {yellow}ПРЫЖОК{default} без остановки, чтобы встать. Ползите с помощью {yellow}W{default} к боту за помощью."
+        "chi"     "不停按{yellow}跳跃{default}键站起来。按{yellow}W{default}键爬向机器人寻求帮助。"
+        "zho"     "不停按{yellow}跳躍{default}鍵站起來。按{yellow}W{default}鍵爬向機器人尋求幫助。"
+        "de"      "Drücke wiederholt {yellow}SPRINGEN{default}, um aufzustehen. Krieche mit {yellow}W{default} zu einem Bot, der dir hilft."
+        "fr"      "Mitraillez {yellow}SAUTER{default} pour vous relever. Rampez avec {yellow}W{default} vers un bot pour obtenir de l’aide."
+        "jp"      "{yellow}ジャンプ{default}を連打して立ち上がりましょう。{yellow}W{default}で這ってBotのところへ行くと助けてもらえます。"
+        "ko"      "{yellow}점프{default} 키를 계속 눌러 일어나세요. {yellow}W{default} 키로 기어가 봇에게 도움을 요청하세요."
+    }
+
+    "Incap_SelfReviveProgress"
+    {
+        "#format" "{1:d},{2:d}"
+        "en"      "STAND UP! {1}/{2}"
+        "pt"      "LEVANTE-SE! {1}/{2}"
+        "pt_p"    "LEVANTA-TE! {1}/{2}"
+        "es"      "¡LEVÁNTATE! {1}/{2}"
+        "las"     "¡LEVÁNTATE! {1}/{2}"
+        "ru"      "ВСТАВАЙ! {1}/{2}"
+        "chi"     "站起来！{1}/{2}"
+        "zho"     "站起來！{1}/{2}"
+        "de"      "STEH AUF! {1}/{2}"
+        "fr"      "DEBOUT ! {1}/{2}"
+        "jp"      "立ち上がれ！{1}/{2}"
+        "ko"      "일어나세요! {1}/{2}"
+    }
+}

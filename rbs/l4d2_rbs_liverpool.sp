@@ -1,29 +1,28 @@
 /**
- * l4d2_rbs_liverpool_1.12.1.sp
+ * l4d2_rbs_liverpool_1.12.10.sp
  *
- * Every 30 seconds Liverpool scans for stranded common infected: living commons
- * that do not have another living common almost touching them. Only
- * those stranded commons are considered. Liverpool averages their positions,
- * chooses the stranded common closest to that center, snapshots that zombie's
- * position, and briefly commands the stranded set to collide at that fixed point
- * so z_brawl_chance can turn the collision into zombie-on-zombie fighting.
+ * Liverpool runs one local-grouping pulse every 30 seconds. A pulse is allowed
+ * only while the global activity flag is true. Any qualifying activity event
+ * turns the flag false and immediately cancels active movement. At the next
+ * scheduled 30-second check, a false flag is changed back to true and that
+ * check is skipped. The following scheduled check may run if no new activity
+ * has cancelled it.
  *
- * A common killed by a non-Survivor, non-fire cause starts/resets a 5-second
- * debounce. The old 30-second timer is paused during that debounce. When it
- * fires, Liverpool runs the same stranded-only repair and starts a fresh
- * 30-second timer. The 5-second repair never uses the global fallback.
+ * Living common infected are divided into local groups. Every member of a
+ * group must be within LOCAL_GROUP_MAX_DISTANCE in 3D and within
+ * LOCAL_GROUP_MAX_VERTICAL_DISTANCE vertically of every other member, so a
+ * group cannot grow into a long chain across the map or connect nearby floors.
+ * Each common is ordered toward its nearest other member in its own group.
+ * There is no global brawl center, saved center, fallback destination, spawn
+ * catch-up, or death repair.
  *
- * Only the regular 30-second timer has a fallback: if its stranded scan cannot
- * create a fresh brawl point, every living common is briefly ordered to the last
- * successful brawl point. The last point persists until round/map end and is
- * replaced only after Liverpool successfully creates a newer brawl point.
+ * The movement command is released after four seconds. A cancellation releases
+ * all active movement commands immediately.
  *
- * Newly spawned living commons are separate from those stranded-only scans:
- * whenever a saved brawl point exists, each new common gets a short catch-up
- * move to that point so new spawns continue feeding the existing brawl.
- *
- * Server-console diagnostics are intentionally quiet: only successful 5-second
- * death repairs and successful 30-second passes print one compact line.
+ * Activity protection includes human Survivor weapon fire, Survivor damage,
+ * Special Infected deaths, Tank spawn/presence, horde activity, a startled
+ * Witch, and finale combat stages. Survivor bots and idle human players do not
+ * count as human shooting activity.
  *
  * Build rules:
  * - Author is always "ribs" and description stays empty.
@@ -37,60 +36,47 @@
 
 #include <sourcemod>
 #include <sdktools>
-#include <sdkhooks>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION              "1.12.1"
+#define PLUGIN_VERSION              "1.12.10"
 
 #define MAXENTITIES                 2048
 #define TEAM_SURVIVOR               2
+#define TEAM_INFECTED               3
 
 #define COMMON_CLASSNAME            "infected"
 
-// Liverpool only pulses commons that are comfortably away from survivors.
-#define SURVIVOR_PROTECTION_RADIUS  750.0
+// Approximate one parked-car length in Source units. This is the maximum
+// pairwise 3D distance allowed between any two commons in the same local group.
+#define LOCAL_GROUP_MAX_DISTANCE    445.0
 
-// A common is stranded only when no other living common is this close.
-#define COMMON_COMPANY_RADIUS       50.0
+// Also enforce a strict vertical separation limit. The 3D distance check alone
+// could still pair commons on nearby floors if their horizontal positions match.
+#define LOCAL_GROUP_MAX_VERTICAL_DISTANCE 64.0
 
-// Wake once every 30 seconds, issue one short movement pulse, then sleep.
 #define PULSE_INTERVAL              30.0
-#define DEATH_BRAWL_DEBOUNCE        5.0
 #define PULSE_DURATION              4.0
-#define MAX_MOVE_COMMANDS_PER_PULSE 32
+#define HORDE_DISTRESS_GRACE        45.0
 
 Handle g_hPulseTimer = null;
 Handle g_hReleaseTimer = null;
-Handle g_hDeathBrawlTimer = null;
 
-float g_fDeathBrawlTarget[3];
-bool g_bDeathBrawlTargetValid = false;
-
-ArrayList g_hEligibleCommons = null;
 ArrayList g_hPulseCommandRefs = null;
-ArrayList g_hLastBrawlCenters = null;
 
-bool g_bDamageHooked[MAXENTITIES + 1];
-bool g_bDeathHandled[MAXENTITIES + 1];
-int g_iCatchUpCommandToken[MAXENTITIES + 1];
+int g_iCommonEntities[MAXENTITIES + 1];
+int g_iCommonGroup[MAXENTITIES + 1];
+int g_iCommonCount = 0;
+bool g_bCommonGrouped[MAXENTITIES + 1];
+float g_fCommonPositions[MAXENTITIES + 1][3];
+
+// Single global activity latch. true = the next scheduled pulse may run;
+// false = the next scheduled check only resets the flag and is skipped.
+bool g_bAllowLiverpoolPulse = true;
+float g_fHordeProtectionUntil = 0.0;
 
 ConVar g_hBrawlChance = null;
 char g_sOldBrawlChance[32];
 bool g_bSavedBrawlChance = false;
-
-// Compact diagnostics for one Liverpool pass. These are reset before every pass
-// so the server gets one summary line instead of several related lines.
-float g_fDiagFreshTarget[3];
-float g_fDiagFallbackTarget[3];
-bool g_bDiagFreshTarget = false;
-bool g_bDiagFallbackTarget = false;
-int g_iDiagFreshAttempted = 0;
-int g_iDiagFreshSucceeded = 0;
-int g_iDiagFreshFailed = 0;
-int g_iDiagFreshInvalidated = 0;
-int g_iDiagFallbackAttempted = 0;
-int g_iDiagFallbackSucceeded = 0;
-int g_iDiagFallbackFailed = 0;
 
 public Plugin myinfo =
 {
@@ -120,290 +106,268 @@ public void OnPluginStart()
         return;
     }
 
-    g_hEligibleCommons = new ArrayList();
     g_hPulseCommandRefs = new ArrayList();
-    g_hLastBrawlCenters = new ArrayList(3);
 
     HookEvent("round_start", Event_RoundStart, EventHookMode_PostNoCopy);
     HookEvent("round_end", Event_RoundEnd, EventHookMode_PostNoCopy);
+    HookEvent("weapon_fire", Event_WeaponFire, EventHookMode_Post);
+    HookEvent("player_hurt", Event_PlayerHurt, EventHookMode_Post);
+    HookEvent("player_death", Event_PlayerDeath, EventHookMode_Post);
+    HookEvent("tank_spawn", Event_TankSpawn, EventHookMode_PostNoCopy);
 
+    ResetActivityProtection();
     ApplyBrawlChance();
-    HookExistingCommonsForDeathTracking();
     RestartGlobalPulseTimer();
-
-    // Late reloads immediately repair stranded commons, then wait 30 seconds.
-    RunLiverpoolPulse(false, "plugin_start");
 }
 
 public void OnPluginEnd()
 {
     StopGlobalPulseTimer();
-    CancelDeathBrawlTimer();
-    ClearDeathBrawlTarget();
     EndCurrentPulse();
     RestoreBrawlChance();
 
-    delete g_hEligibleCommons;
-    g_hEligibleCommons = null;
-
     delete g_hPulseCommandRefs;
     g_hPulseCommandRefs = null;
-
-    delete g_hLastBrawlCenters;
-    g_hLastBrawlCenters = null;
 }
 
 public void OnMapStart()
 {
+    ResetActivityProtection();
     ApplyBrawlChance();
-    EnsureGlobalPulseTimer();
+    RestartGlobalPulseTimer();
 }
 
 public void OnMapEnd()
 {
-    CancelDeathBrawlTimer();
-    ClearDeathBrawlTarget();
+    BlockNextLiverpoolPulse();
     EndCurrentPulse();
-    ClearLastBrawlCenters();
-    ResetScratchState();
+    g_fHordeProtectionUntil = 0.0;
+    g_iCommonCount = 0;
 }
 
 public void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 {
+    ResetActivityProtection();
     ApplyBrawlChance();
     RestartGlobalPulseTimer();
-
-    // New rounds immediately repair stranded commons, then wait 30 seconds.
-    RunLiverpoolPulse(false, "round_start");
 }
 
 public void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
 {
-    CancelDeathBrawlTimer();
-    ClearDeathBrawlTarget();
+    BlockNextLiverpoolPulse();
     EndCurrentPulse();
-    ClearLastBrawlCenters();
-    ResetScratchState();
+    g_fHordeProtectionUntil = 0.0;
+    g_iCommonCount = 0;
 }
 
-public void OnEntityCreated(int entity, const char[] classname)
+public void Event_WeaponFire(Event event, const char[] name, bool dontBroadcast)
 {
-    if (!StrEqual(classname, COMMON_CLASSNAME, false))
+    if (!g_bAllowLiverpoolPulse)
         return;
 
-    if (!IsTrackableEntityIndex(entity))
-        return;
+    int client = GetClientOfUserId(event.GetInt("userid"));
 
-    g_bDamageHooked[entity] = false;
-    g_bDeathHandled[entity] = false;
-
-    // Entity creation is slightly earlier than the point where an infected is
-    // ready for navigation commands. SpawnPost + one frame gives the Director
-    // time to finish initializing the new common before Liverpool evaluates it.
-    SDKHook(entity, SDKHook_SpawnPost, OnCommonSpawnPost);
-}
-
-public void OnEntityDestroyed(int entity)
-{
-    if (!IsTrackableEntityIndex(entity))
-        return;
-
-    g_bDamageHooked[entity] = false;
-    g_bDeathHandled[entity] = false;
-    g_iCatchUpCommandToken[entity]++;
-}
-
-public void OnCommonSpawnPost(int entity)
-{
-    if (!IsTrackableEntityIndex(entity))
-        return;
-
-    SDKUnhook(entity, SDKHook_SpawnPost, OnCommonSpawnPost);
-    HookCommonForDeathTracking(entity);
-    RequestFrame(Frame_CatchUpSpawnedCommon, EntIndexToEntRef(entity));
-}
-
-void HookExistingCommonsForDeathTracking()
-{
-    int entity = -1;
-
-    while ((entity = FindEntityByClassname(entity, COMMON_CLASSNAME)) != -1)
-    {
-        HookCommonForDeathTracking(entity);
-    }
-}
-
-void HookCommonForDeathTracking(int entity)
-{
-    if (!IsValidCommon(entity) || g_bDamageHooked[entity])
-        return;
-
-    SDKHook(entity, SDKHook_OnTakeDamagePost, OnCommonTakeDamagePost);
-    g_bDamageHooked[entity] = true;
-}
-
-public void OnCommonTakeDamagePost(int victim, int attacker, int inflictor, float damage, int damagetype)
-{
-    if (!IsValidCommon(victim) || g_bDeathHandled[victim])
-        return;
-
-    if (!HasEntProp(victim, Prop_Data, "m_iHealth")
-        || GetEntProp(victim, Prop_Data, "m_iHealth") > 0)
+    // Only an active human Survivor counts as player shooting activity. Ignore
+    // Survivor bots, idle human players, and every other non-player client.
+    if (client < 1
+        || !IsClientInGame(client)
+        || IsFakeClient(client)
+        || GetClientTeam(client) != TEAM_SURVIVOR
+        || !IsPlayerAlive(client)
+        || L4D_IsPlayerIdle(client))
     {
         return;
     }
 
-    // This damage event is the death event for Liverpool purposes. Never let
-    // later post-death damage on the same entity keep extending the debounce.
-    g_bDeathHandled[victim] = true;
-
-    if ((damagetype & (DMG_BURN | DMG_SLOWBURN)) != 0)
-        return;
-
-    if (IsSurvivorAttacker(attacker))
-        return;
-
-    float deathPos[3];
-    GetEntPropVector(victim, Prop_Send, "m_vecOrigin", deathPos);
-    ScheduleDeathBrawlRefresh(deathPos);
+    BlockNextLiverpoolPulse();
 }
 
-bool IsSurvivorAttacker(int attacker)
+public void Event_PlayerHurt(Event event, const char[] name, bool dontBroadcast)
 {
-    return attacker >= 1
-        && attacker <= MaxClients
-        && IsClientInGame(attacker)
-        && GetClientTeam(attacker) == TEAM_SURVIVOR;
-}
-
-void ScheduleDeathBrawlRefresh(const float deathPos[3])
-{
-    // True debounce: every qualifying death pushes the repair back to five
-    // seconds after the most recent qualifying death, and that newest death
-    // position becomes the repair target.
-    g_fDeathBrawlTarget[0] = deathPos[0];
-    g_fDeathBrawlTarget[1] = deathPos[1];
-    g_fDeathBrawlTarget[2] = deathPos[2];
-    g_bDeathBrawlTargetValid = true;
-
-    CancelDeathBrawlTimer();
-    StopGlobalPulseTimer();
-
-    g_hDeathBrawlTimer = CreateTimer(
-        DEATH_BRAWL_DEBOUNCE,
-        Timer_DeathBrawlRefresh,
-        _,
-        TIMER_FLAG_NO_MAPCHANGE
-    );
-}
-
-public Action Timer_DeathBrawlRefresh(Handle timer)
-{
-    if (timer != g_hDeathBrawlTimer)
-        return Plugin_Stop;
-
-    g_hDeathBrawlTimer = null;
-
-    // The 5-second repair becomes the new timing origin for the normal cycle.
-    RestartGlobalPulseTimer();
-
-    if (!g_bDeathBrawlTargetValid)
-        return Plugin_Stop;
-
-    float targetPos[3];
-    targetPos[0] = g_fDeathBrawlTarget[0];
-    targetPos[1] = g_fDeathBrawlTarget[1];
-    targetPos[2] = g_fDeathBrawlTarget[2];
-    ClearDeathBrawlTarget();
-
-    RunDeathLocationRepair(targetPos);
-    return Plugin_Stop;
-}
-
-void ClearDeathBrawlTarget()
-{
-    g_bDeathBrawlTargetValid = false;
-    g_fDeathBrawlTarget[0] = 0.0;
-    g_fDeathBrawlTarget[1] = 0.0;
-    g_fDeathBrawlTarget[2] = 0.0;
-}
-
-void CancelDeathBrawlTimer()
-{
-    if (g_hDeathBrawlTimer == null)
+    if (!g_bAllowLiverpoolPulse)
         return;
 
-    delete g_hDeathBrawlTimer;
-    g_hDeathBrawlTimer = null;
+    int client = GetClientOfUserId(event.GetInt("userid"));
+
+    // Damage to any Survivor is distress evidence, including damage to bots.
+    if (client < 1 || !IsClientInGame(client) || GetClientTeam(client) != TEAM_SURVIVOR)
+        return;
+
+    BlockNextLiverpoolPulse();
 }
 
-public void Frame_CatchUpSpawnedCommon(any entRef)
+public void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast)
 {
-    int entity = EntRefToEntIndex(entRef);
-
-    // Spawn catch-up is intentionally independent from the 5s/30s stranded
-    // filters. Once Liverpool has a saved brawl point, every newly spawned
-    // living common should briefly head there and join the existing brawl.
-    if (!IsLivingCommon(entity))
+    if (!g_bAllowLiverpoolPulse)
         return;
 
-    float commonPos[3];
-    GetEntPropVector(entity, Prop_Send, "m_vecOrigin", commonPos);
+    int victim = GetClientOfUserId(event.GetInt("userid"));
 
-    float targetPos[3];
-    if (!FindNearestLastBrawlCenter(commonPos, targetPos))
+    // Player-controlled Special Infected are clients on the Infected team.
+    if (victim < 1 || !IsClientInGame(victim) || GetClientTeam(victim) != TEAM_INFECTED)
         return;
 
-    if (GetFeatureStatus(FeatureType_Native, "L4D2_CommandABot") != FeatureStatus_Available)
-        return;
-
-    // A freshly spawned common gets only a short catch-up order. A later normal
-    // Liverpool pulse increments this token before re-commanding the same entity,
-    // preventing an older catch-up timer from resetting the newer pulse command.
-    int token = ++g_iCatchUpCommandToken[entity];
-
-    if (!L4D2_CommandABot(entity, 0, BOT_CMD_MOVE, targetPos))
-        return;
-
-    DataPack pack;
-    CreateDataTimer(
-        PULSE_DURATION,
-        Timer_ReleaseCatchUpCommon,
-        pack,
-        TIMER_FLAG_NO_MAPCHANGE
-    );
-    pack.WriteCell(entRef);
-    pack.WriteCell(token);
+    BlockNextLiverpoolPulse();
 }
 
-public Action Timer_ReleaseCatchUpCommon(Handle timer, DataPack pack)
+public void Event_TankSpawn(Event event, const char[] name, bool dontBroadcast)
 {
-    pack.Reset();
+    if (!g_bAllowLiverpoolPulse)
+        return;
 
-    int entity = EntRefToEntIndex(pack.ReadCell());
-    int token = pack.ReadCell();
+    BlockNextLiverpoolPulse();
+}
 
-    if (!IsValidCommon(entity))
-        return Plugin_Stop;
+public void L4D_OnMobRushStart_Post()
+{
+    if (!g_bAllowLiverpoolPulse)
+        return;
 
-    if (g_iCatchUpCommandToken[entity] != token)
-        return Plugin_Stop;
+    MarkHordeActivity();
+}
 
-    if (GetFeatureStatus(FeatureType_Native, "L4D2_CommandABot") == FeatureStatus_Available)
+public void L4D_OnSpawnMob_Post(int amount)
+{
+    if (!g_bAllowLiverpoolPulse || amount <= 0)
+        return;
+
+    MarkHordeActivity();
+}
+
+public void L4D_OnSpawnITMob_Post(int amount)
+{
+    if (!g_bAllowLiverpoolPulse || amount <= 0)
+        return;
+
+    MarkHordeActivity();
+}
+
+public void L4D_OnWitchSetHarasser(int witch, int victim)
+{
+    if (!g_bAllowLiverpoolPulse)
+        return;
+
+    // Witch initialization can report victim=0. Only a real harasser counts.
+    if (victim > 0 && victim <= MaxClients && IsClientInGame(victim))
+        BlockNextLiverpoolPulse();
+}
+
+public void L4D2_OnChangeFinaleStage_Post(int finaleType, const char[] arg)
+{
+    if (!g_bAllowLiverpoolPulse)
+        return;
+
+    if (IsFinaleCombatStage(finaleType))
+        BlockNextLiverpoolPulse();
+}
+
+void MarkHordeActivity()
+{
+    if (!g_bAllowLiverpoolPulse)
+        return;
+
+    float protectionUntil = GetGameTime() + HORDE_DISTRESS_GRACE;
+    if (protectionUntil > g_fHordeProtectionUntil)
+        g_fHordeProtectionUntil = protectionUntil;
+
+    BlockNextLiverpoolPulse();
+}
+
+void BlockNextLiverpoolPulse()
+{
+    if (!g_bAllowLiverpoolPulse)
+        return;
+
+    g_bAllowLiverpoolPulse = false;
+    EndCurrentPulse();
+}
+
+void ResetActivityProtection()
+{
+    g_bAllowLiverpoolPulse = true;
+    g_fHordeProtectionUntil = 0.0;
+}
+
+bool IsFinaleCombatStage(int finaleType)
+{
+    // Explicit comparisons remain compatible with the server's SourcePawn
+    // compiler and the Left4DHooks finale-stage constants.
+    return finaleType == FINALE_GAUNTLET_1
+        || finaleType == FINALE_HORDE_ATTACK_1
+        || finaleType == FINALE_HALFTIME_BOSS
+        || finaleType == FINALE_GAUNTLET_2
+        || finaleType == FINALE_HORDE_ATTACK_2
+        || finaleType == FINALE_FINAL_BOSS
+        || finaleType == FINALE_HORDE_ESCAPE
+        || finaleType == FINALE_CUSTOM_PANIC
+        || finaleType == FINALE_CUSTOM_TANK
+        || finaleType == FINALE_GAUNTLET_START
+        || finaleType == FINALE_GAUNTLET_HORDE
+        || finaleType == FINALE_GAUNTLET_HORDE_BONUSTIME
+        || finaleType == FINALE_GAUNTLET_BOSS_INCOMING
+        || finaleType == FINALE_GAUNTLET_BOSS
+        || finaleType == FINALE_GAUNTLET_ESCAPE;
+}
+
+bool IsTankCurrentlyInPlay()
+{
+    if (GetFeatureStatus(FeatureType_Native, "L4D2Direct_GetTankCount") == FeatureStatus_Available)
+        return L4D2Direct_GetTankCount() > 0;
+
+    if (GetFeatureStatus(FeatureType_Native, "L4D2_IsTankInPlay") == FeatureStatus_Available)
+        return L4D2_IsTankInPlay();
+
+    // Fallback for servers where neither optional Tank-count native exists.
+    for (int client = 1; client <= MaxClients; client++)
     {
-        L4D2_CommandABot(entity, 0, BOT_CMD_RESET);
+        if (!IsClientInGame(client)
+            || GetClientTeam(client) != TEAM_INFECTED
+            || !IsPlayerAlive(client)
+            || !HasEntProp(client, Prop_Send, "m_zombieClass"))
+        {
+            continue;
+        }
+
+        if (GetEntProp(client, Prop_Send, "m_zombieClass") == 8)
+            return true;
     }
 
-    g_iCatchUpCommandToken[entity]++;
-    return Plugin_Stop;
+    return false;
+}
+
+bool IsLiveDistressActive()
+{
+    if (GetFeatureStatus(FeatureType_Native, "L4D_HasMapStarted") == FeatureStatus_Available
+        && !L4D_HasMapStarted())
+    {
+        return false;
+    }
+
+    if (GetGameTime() < g_fHordeProtectionUntil)
+        return true;
+
+    if (IsTankCurrentlyInPlay())
+        return true;
+
+    if (GetFeatureStatus(FeatureType_Native, "L4D2Direct_GetPendingMobCount") == FeatureStatus_Available
+        && L4D2Direct_GetPendingMobCount() > 0)
+    {
+        return true;
+    }
+
+    if (GetFeatureStatus(FeatureType_Native, "L4D2_GetCurrentFinaleStage") == FeatureStatus_Available
+        && IsFinaleCombatStage(L4D2_GetCurrentFinaleStage()))
+    {
+        return true;
+    }
+
+    return false;
 }
 
 void ApplyBrawlChance()
 {
     if (g_hBrawlChance == null)
-    {
         g_hBrawlChance = FindConVar("z_brawl_chance");
-    }
 
     if (g_hBrawlChance == null)
     {
@@ -418,7 +382,6 @@ void ApplyBrawlChance()
     }
 
     g_hBrawlChance.SetString("100", true, false);
-
 }
 
 void RestoreBrawlChance()
@@ -435,8 +398,6 @@ void EnsureGlobalPulseTimer()
     if (g_hPulseTimer != null)
         return;
 
-    // Deliberately survives map changes. OnMapStart/round_start call this too,
-    // so plugin reloads and unusual round/map flows self-heal the timer state.
     g_hPulseTimer = CreateTimer(
         PULSE_INTERVAL,
         Timer_GlobalLiverpoolPulse,
@@ -465,133 +426,68 @@ public Action Timer_GlobalLiverpoolPulse(Handle timer)
     if (timer != g_hPulseTimer)
         return Plugin_Stop;
 
-    RunLiverpoolPulse(true, "timer_30s");
+    // A cancellation consumes one complete interval: restore the flag and do
+    // not run grouping until the following 30-second check.
+    if (!g_bAllowLiverpoolPulse)
+    {
+        g_bAllowLiverpoolPulse = true;
+        return Plugin_Continue;
+    }
+
+    // Sample persistent distress states as well as the event callbacks. A live
+    // distress state cancels this interval and uses the same latch behavior.
+    if (IsLiveDistressActive())
+    {
+        BlockNextLiverpoolPulse();
+        return Plugin_Continue;
+    }
+
+    RunLocalGroupPulse();
     return Plugin_Continue;
 }
 
-void ResetPassDiagnostics()
+void RunLocalGroupPulse()
 {
-    g_bDiagFreshTarget = false;
-    g_bDiagFallbackTarget = false;
-
-    g_fDiagFreshTarget[0] = 0.0;
-    g_fDiagFreshTarget[1] = 0.0;
-    g_fDiagFreshTarget[2] = 0.0;
-
-    g_fDiagFallbackTarget[0] = 0.0;
-    g_fDiagFallbackTarget[1] = 0.0;
-    g_fDiagFallbackTarget[2] = 0.0;
-
-    g_iDiagFreshAttempted = 0;
-    g_iDiagFreshSucceeded = 0;
-    g_iDiagFreshFailed = 0;
-    g_iDiagFreshInvalidated = 0;
-
-    g_iDiagFallbackAttempted = 0;
-    g_iDiagFallbackSucceeded = 0;
-    g_iDiagFallbackFailed = 0;
-}
-
-void RunDeathLocationRepair(float targetPos[3])
-{
-    if (g_hEligibleCommons == null || g_hPulseCommandRefs == null)
+    if (!g_bAllowLiverpoolPulse)
         return;
 
     if (GetFeatureStatus(FeatureType_Native, "L4D2_CommandABot") != FeatureStatus_Available)
-    {
-        EndCurrentPulse();
         return;
-    }
 
     EndCurrentPulse();
 
-    int livingCount = 0;
-    int nearSurvivorCount = 0;
-    int hasCompanyCount = 0;
-    BuildEligibleCommonList(livingCount, nearSurvivorCount, hasCompanyCount);
-
-    int strandedCount = g_hEligibleCommons.Length;
-    if (strandedCount <= 0)
+    int groupCount = BuildLocalGroups();
+    if (g_iCommonCount < 2)
         return;
 
-    int attempted = 0;
-    int moved = 0;
+    int clusteredCommons = 0;
+    int moveCommands = 0;
 
-    for (int i = 0; i < strandedCount; i++)
+    for (int i = 0; i < g_iCommonCount; i++)
     {
-        int common = EntRefToEntIndex(g_hEligibleCommons.Get(i));
+        int common = g_iCommonEntities[i];
 
-        if (!IsValidCommon(common))
+        if (!IsLivingCommon(common))
             continue;
 
-        if (attempted >= MAX_MOVE_COMMANDS_PER_PULSE)
-            break;
+        int groupId = g_iCommonGroup[common];
+        int partner = FindNearestLocalPartner(common, groupId);
 
-        attempted++;
-        g_iCatchUpCommandToken[common]++;
+        if (partner == -1 || !IsLivingCommon(partner))
+            continue;
+
+        clusteredCommons++;
+
+        // Each common moves toward its nearest local group member. No shared
+        // center or cross-map destination is calculated or stored.
+        float targetPos[3];
+        GetEntPropVector(partner, Prop_Send, "m_vecOrigin", targetPos);
 
         if (L4D2_CommandABot(common, 0, BOT_CMD_MOVE, targetPos))
         {
             g_hPulseCommandRefs.Push(EntIndexToEntRef(common));
-            moved++;
+            moveCommands++;
         }
-    }
-
-    if (moved <= 0)
-        return;
-
-    // A successful death-location repair is now the active brawl point, so
-    // newly spawned commons catch up here and the later 30-second fallback
-    // can reuse it if no fresh point can be calculated.
-    SetLastBrawlCenter(targetPos);
-
-    g_hReleaseTimer = CreateTimer(
-        PULSE_DURATION,
-        Timer_EndLiverpoolPulse,
-        _,
-        TIMER_FLAG_NO_MAPCHANGE
-    );
-
-    PrintToServer(
-        "[RBS LIVERPOOL] timer=5s success mode=death_location living=%d stranded=%d target=%.0f,%.0f,%.0f moved=%d",
-        livingCount,
-        strandedCount,
-        targetPos[0],
-        targetPos[1],
-        targetPos[2],
-        moved
-    );
-}
-
-void RunLiverpoolPulse(bool allowLastBrawlFallback, const char[] trigger)
-{
-    ResetPassDiagnostics();
-
-    if (g_hEligibleCommons == null || g_hPulseCommandRefs == null)
-        return;
-
-    if (GetFeatureStatus(FeatureType_Native, "L4D2_CommandABot") != FeatureStatus_Available)
-    {
-        EndCurrentPulse();
-        return;
-    }
-
-    EndCurrentPulse();
-
-    int livingCount = 0;
-    int nearSurvivorCount = 0;
-    int hasCompanyCount = 0;
-    BuildEligibleCommonList(livingCount, nearSurvivorCount, hasCompanyCount);
-
-    int strandedCount = g_hEligibleCommons.Length;
-
-    int moveCommands = GatherEligibleCommons();
-    bool usedFallback = false;
-
-    if (moveCommands == 0 && allowLastBrawlFallback)
-    {
-        moveCommands = GatherAllCommonsAtLastBrawlPoint();
-        usedFallback = moveCommands > 0;
     }
 
     if (moveCommands <= 0)
@@ -604,54 +500,164 @@ void RunLiverpoolPulse(bool allowLastBrawlFallback, const char[] trigger)
         TIMER_FLAG_NO_MAPCHANGE
     );
 
-    // Only the regular 30-second timer logs here. Plugin-start/round-start
-    // repairs stay silent; the 5-second death repair has its own target path.
-    bool isThirtySecondPass = StrEqual(trigger, "timer_30s");
-
-    if (!isThirtySecondPass)
-        return;
-
-    float target[3];
-    bool hasTarget = false;
-
-    if (usedFallback && g_bDiagFallbackTarget)
-    {
-        target[0] = g_fDiagFallbackTarget[0];
-        target[1] = g_fDiagFallbackTarget[1];
-        target[2] = g_fDiagFallbackTarget[2];
-        hasTarget = true;
-    }
-    else if (g_bDiagFreshTarget)
-    {
-        target[0] = g_fDiagFreshTarget[0];
-        target[1] = g_fDiagFreshTarget[1];
-        target[2] = g_fDiagFreshTarget[2];
-        hasTarget = true;
-    }
-
-    if (!hasTarget)
-        return;
-
     PrintToServer(
-        "[RBS LIVERPOOL] timer=%s success mode=%s living=%d stranded=%d target=%.0f,%.0f,%.0f moved=%d",
-        "30s",
-        usedFallback ? "fallback" : "fresh",
-        livingCount,
-        strandedCount,
-        target[0],
-        target[1],
-        target[2],
-        moveCommands
+        "[RBS LIVERPOOL] timer=30s groups=%d commons=%d moved=%d max_3d=%.0f max_z=%.0f",
+        groupCount,
+        clusteredCommons,
+        moveCommands,
+        LOCAL_GROUP_MAX_DISTANCE,
+        LOCAL_GROUP_MAX_VERTICAL_DISTANCE
     );
+}
+
+int BuildLocalGroups()
+{
+    GatherLivingCommons();
+
+    int groupCount = 0;
+
+    // Greedy bounded-diameter clustering. A candidate joins only when it is
+    // within the maximum distance of every existing member of that group.
+    for (int i = 0; i < g_iCommonCount; i++)
+    {
+        int seed = g_iCommonEntities[i];
+
+        if (g_bCommonGrouped[seed])
+            continue;
+
+        int groupId = groupCount++;
+        g_bCommonGrouped[seed] = true;
+        g_iCommonGroup[seed] = groupId;
+
+        for (int j = i + 1; j < g_iCommonCount; j++)
+        {
+            int candidate = g_iCommonEntities[j];
+
+            if (g_bCommonGrouped[candidate])
+                continue;
+
+            if (!CanJoinLocalGroup(candidate, groupId))
+                continue;
+
+            g_bCommonGrouped[candidate] = true;
+            g_iCommonGroup[candidate] = groupId;
+        }
+    }
+
+    return groupCount;
+}
+
+void GatherLivingCommons()
+{
+    g_iCommonCount = 0;
+
+    int entity = -1;
+    while ((entity = FindEntityByClassname(entity, COMMON_CLASSNAME)) != -1)
+    {
+        if (!IsLivingCommon(entity))
+            continue;
+
+        if (g_iCommonCount >= MAXENTITIES + 1)
+            break;
+
+        g_iCommonEntities[g_iCommonCount++] = entity;
+        g_iCommonGroup[entity] = -1;
+        g_bCommonGrouped[entity] = false;
+        GetEntPropVector(entity, Prop_Send, "m_vecOrigin", g_fCommonPositions[entity]);
+    }
+}
+
+bool CanJoinLocalGroup(int candidate, int groupId)
+{
+    bool foundMember = false;
+
+    for (int i = 0; i < g_iCommonCount; i++)
+    {
+        int member = g_iCommonEntities[i];
+        if (g_iCommonGroup[member] != groupId)
+            continue;
+
+        foundMember = true;
+
+        if (!IsWithinLocalGroupRange(candidate, member))
+            return false;
+    }
+
+    return foundMember;
+}
+
+bool IsWithinLocalGroupRange(int first, int second)
+{
+    float verticalDistance = g_fCommonPositions[first][2] - g_fCommonPositions[second][2];
+    if (verticalDistance < 0.0)
+        verticalDistance = -verticalDistance;
+
+    if (verticalDistance > LOCAL_GROUP_MAX_VERTICAL_DISTANCE)
+        return false;
+
+    // GetVectorDistance uses all three vector components, including Z.
+    return GetVectorDistance(
+        g_fCommonPositions[first],
+        g_fCommonPositions[second]
+    ) <= LOCAL_GROUP_MAX_DISTANCE;
+}
+
+int FindNearestLocalPartner(int entity, int groupId)
+{
+    int nearest = -1;
+    float nearestDistance = LOCAL_GROUP_MAX_DISTANCE + 1.0;
+
+    for (int i = 0; i < g_iCommonCount; i++)
+    {
+        int candidate = g_iCommonEntities[i];
+
+        if (candidate == entity || g_iCommonGroup[candidate] != groupId)
+            continue;
+
+        if (!IsWithinLocalGroupRange(entity, candidate))
+            continue;
+
+        float distance = GetVectorDistance(
+            g_fCommonPositions[entity],
+            g_fCommonPositions[candidate]
+        );
+
+        if (distance < nearestDistance)
+        {
+            nearest = candidate;
+            nearestDistance = distance;
+        }
+    }
+
+    return nearest;
+}
+
+bool IsLivingCommon(int entity)
+{
+    if (entity <= MaxClients || entity > MAXENTITIES || !IsValidEntity(entity))
+        return false;
+
+    char classname[32];
+    GetEntityClassname(entity, classname, sizeof(classname));
+
+    if (!StrEqual(classname, COMMON_CLASSNAME, false))
+        return false;
+
+    if (HasEntProp(entity, Prop_Data, "m_iHealth")
+        && GetEntProp(entity, Prop_Data, "m_iHealth") <= 0)
+    {
+        return false;
+    }
+
+    return true;
 }
 
 public Action Timer_EndLiverpoolPulse(Handle timer)
 {
-    if (timer == g_hReleaseTimer)
-    {
-        g_hReleaseTimer = null;
-    }
+    if (timer != g_hReleaseTimer)
+        return Plugin_Stop;
 
+    g_hReleaseTimer = null;
     ReleasePulseCommands();
     return Plugin_Stop;
 }
@@ -677,350 +683,12 @@ void ReleasePulseCommands()
 
     for (int i = 0; i < g_hPulseCommandRefs.Length; i++)
     {
-        int entity = EntRefToEntIndex(g_hPulseCommandRefs.Get(i));
+        int entRef = g_hPulseCommandRefs.Get(i);
+        int entity = EntRefToEntIndex(entRef);
 
-        if (!nativeAvailable || !IsValidCommon(entity))
-            continue;
-
-        L4D2_CommandABot(entity, 0, BOT_CMD_RESET);
+        if (nativeAvailable && IsLivingCommon(entity))
+            L4D2_CommandABot(entity, 0, BOT_CMD_RESET);
     }
 
     g_hPulseCommandRefs.Clear();
-}
-
-void BuildEligibleCommonList(int &livingCount, int &nearSurvivorCount, int &hasCompanyCount)
-{
-    g_hEligibleCommons.Clear();
-    ResetScratchState();
-
-    livingCount = 0;
-    nearSurvivorCount = 0;
-    hasCompanyCount = 0;
-
-    int entity = -1;
-
-    while ((entity = FindEntityByClassname(entity, COMMON_CLASSNAME)) != -1)
-    {
-        if (!IsLivingCommon(entity))
-            continue;
-
-        livingCount++;
-
-        float pos[3];
-        GetEntPropVector(entity, Prop_Send, "m_vecOrigin", pos);
-
-        if (IsNearLivingSurvivor(pos))
-        {
-            nearSurvivorCount++;
-            continue;
-        }
-
-        if (HasNearbyLivingCommon(entity, pos))
-        {
-            hasCompanyCount++;
-            continue;
-        }
-
-        g_hEligibleCommons.Push(EntIndexToEntRef(entity));
-    }
-}
-
-int GatherEligibleCommons()
-{
-    int count = g_hEligibleCommons.Length;
-
-    if (count < 2)
-        return 0;
-
-    float center[3];
-    if (!CalculateStrandedCenter(center))
-        return 0;
-
-    int centerCommon = FindStrandedCommonClosestToPoint(center);
-    if (centerCommon == -1)
-        return 0;
-
-    float targetPos[3];
-    GetEntPropVector(centerCommon, Prop_Send, "m_vecOrigin", targetPos);
-
-    g_bDiagFreshTarget = true;
-    g_fDiagFreshTarget[0] = targetPos[0];
-    g_fDiagFreshTarget[1] = targetPos[1];
-    g_fDiagFreshTarget[2] = targetPos[2];
-
-    int moveCommands = 0;
-
-    for (int i = 0; i < count; i++)
-    {
-        int common = EntRefToEntIndex(g_hEligibleCommons.Get(i));
-
-        if (!IsValidCommon(common))
-        {
-            g_iDiagFreshInvalidated++;
-            continue;
-        }
-
-        if (g_iDiagFreshAttempted >= MAX_MOVE_COMMANDS_PER_PULSE)
-            continue;
-
-        g_iDiagFreshAttempted++;
-        g_iCatchUpCommandToken[common]++;
-
-        if (L4D2_CommandABot(common, 0, BOT_CMD_MOVE, targetPos))
-        {
-            g_hPulseCommandRefs.Push(EntIndexToEntRef(common));
-            moveCommands++;
-            g_iDiagFreshSucceeded++;
-        }
-        else
-        {
-            g_iDiagFreshFailed++;
-        }
-    }
-
-    if (moveCommands >= 2)
-    {
-        SetLastBrawlCenter(targetPos);
-    }
-
-    return moveCommands;
-}
-
-bool CalculateStrandedCenter(float center[3])
-{
-    center[0] = 0.0;
-    center[1] = 0.0;
-    center[2] = 0.0;
-
-    int members = 0;
-    int count = g_hEligibleCommons.Length;
-
-    for (int i = 0; i < count; i++)
-    {
-        int common = EntRefToEntIndex(g_hEligibleCommons.Get(i));
-
-        if (!IsValidCommon(common))
-            continue;
-
-        float commonPos[3];
-        GetEntPropVector(common, Prop_Send, "m_vecOrigin", commonPos);
-
-        center[0] += commonPos[0];
-        center[1] += commonPos[1];
-        center[2] += commonPos[2];
-        members++;
-    }
-
-    if (members < 2)
-        return false;
-
-    center[0] /= float(members);
-    center[1] /= float(members);
-    center[2] /= float(members);
-    return true;
-}
-
-int FindStrandedCommonClosestToPoint(const float point[3])
-{
-    int closest = -1;
-    float closestDistance = 0.0;
-    int count = g_hEligibleCommons.Length;
-
-    for (int i = 0; i < count; i++)
-    {
-        int common = EntRefToEntIndex(g_hEligibleCommons.Get(i));
-
-        if (!IsValidCommon(common))
-            continue;
-
-        float commonPos[3];
-        GetEntPropVector(common, Prop_Send, "m_vecOrigin", commonPos);
-
-        float distance = GetVectorDistance(commonPos, point);
-
-        if (closest == -1 || distance < closestDistance)
-        {
-            closest = common;
-            closestDistance = distance;
-        }
-    }
-
-    return closest;
-}
-
-int GatherAllCommonsAtLastBrawlPoint()
-{
-    float targetPos[3];
-
-    if (!GetLastBrawlCenter(targetPos))
-        return 0;
-
-    g_bDiagFallbackTarget = true;
-    g_fDiagFallbackTarget[0] = targetPos[0];
-    g_fDiagFallbackTarget[1] = targetPos[1];
-    g_fDiagFallbackTarget[2] = targetPos[2];
-
-    int moveCommands = 0;
-    int entity = -1;
-
-    while ((entity = FindEntityByClassname(entity, COMMON_CLASSNAME)) != -1)
-    {
-        if (!IsLivingCommon(entity))
-            continue;
-
-        if (g_iDiagFallbackAttempted >= MAX_MOVE_COMMANDS_PER_PULSE)
-            continue;
-
-        g_iDiagFallbackAttempted++;
-        g_iCatchUpCommandToken[entity]++;
-
-        if (L4D2_CommandABot(entity, 0, BOT_CMD_MOVE, targetPos))
-        {
-            g_hPulseCommandRefs.Push(EntIndexToEntRef(entity));
-            moveCommands++;
-            g_iDiagFallbackSucceeded++;
-        }
-        else
-        {
-            g_iDiagFallbackFailed++;
-        }
-    }
-
-    return moveCommands;
-}
-
-void SetLastBrawlCenter(const float center[3])
-{
-    if (g_hLastBrawlCenters == null)
-        return;
-
-    g_hLastBrawlCenters.Clear();
-    g_hLastBrawlCenters.PushArray(center, 3);
-}
-
-bool GetLastBrawlCenter(float target[3])
-{
-    if (g_hLastBrawlCenters == null || g_hLastBrawlCenters.Length == 0)
-        return false;
-
-    g_hLastBrawlCenters.GetArray(g_hLastBrawlCenters.Length - 1, target, 3);
-    return true;
-}
-
-void ClearLastBrawlCenters()
-{
-    if (g_hLastBrawlCenters != null)
-    {
-        g_hLastBrawlCenters.Clear();
-    }
-}
-
-bool FindNearestLastBrawlCenter(const float origin[3], float target[3])
-{
-    if (g_hLastBrawlCenters == null || g_hLastBrawlCenters.Length == 0)
-        return false;
-
-    bool found = false;
-    float bestDistance = 0.0;
-    float center[3];
-
-    for (int i = 0; i < g_hLastBrawlCenters.Length; i++)
-    {
-        g_hLastBrawlCenters.GetArray(i, center, 3);
-        float distance = GetVectorDistance(origin, center);
-
-        if (!found || distance < bestDistance)
-        {
-            target[0] = center[0];
-            target[1] = center[1];
-            target[2] = center[2];
-            bestDistance = distance;
-            found = true;
-        }
-    }
-
-    return found;
-}
-
-bool HasNearbyLivingCommon(int entity, const float pos[3])
-{
-    int other = -1;
-
-    while ((other = FindEntityByClassname(other, COMMON_CLASSNAME)) != -1)
-    {
-        if (other == entity || !IsLivingCommon(other))
-            continue;
-
-        float otherPos[3];
-        GetEntPropVector(other, Prop_Send, "m_vecOrigin", otherPos);
-
-        if (GetVectorDistance(pos, otherPos) <= COMMON_COMPANY_RADIUS)
-            return true;
-    }
-
-    return false;
-}
-
-bool IsLivingCommon(int entity)
-{
-    if (!IsValidCommon(entity))
-        return false;
-
-    if (HasEntProp(entity, Prop_Data, "m_iHealth")
-        && GetEntProp(entity, Prop_Data, "m_iHealth") <= 0)
-    {
-        return false;
-    }
-
-    return true;
-}
-
-bool IsNearLivingSurvivor(const float pos[3])
-{
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (!IsClientInGame(client))
-            continue;
-
-        if (GetClientTeam(client) != TEAM_SURVIVOR)
-            continue;
-
-        if (!IsPlayerAlive(client))
-            continue;
-
-        float survivorPos[3];
-        GetClientAbsOrigin(client, survivorPos);
-
-        if (GetVectorDistance(pos, survivorPos) <= SURVIVOR_PROTECTION_RADIUS)
-            return true;
-    }
-
-    return false;
-}
-
-bool IsValidCommon(int entity)
-{
-    if (!IsTrackableEntityIndex(entity))
-        return false;
-
-    if (!IsValidEntity(entity))
-        return false;
-
-    char classname[32];
-    GetEntityClassname(entity, classname, sizeof(classname));
-
-    return StrEqual(classname, COMMON_CLASSNAME, false);
-}
-
-bool IsTrackableEntityIndex(int entity)
-{
-    return entity > MaxClients && entity <= MAXENTITIES;
-}
-
-void ResetScratchState()
-{
-    if (g_hEligibleCommons != null)
-    {
-        g_hEligibleCommons.Clear();
-    }
 }

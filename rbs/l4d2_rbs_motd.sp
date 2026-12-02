@@ -10,16 +10,34 @@
  * 4. Do not add plugin ConVars, including a version ConVar.
  * 5. Use l4d2_rbs_pdata as the authoritative source for player membership.
  * 6. Write plugin activity to logs/l4d2_rbs_motd.log.
- * 7. Keep player-facing text localized in English, Spanish and Portuguese.
- * 8. Read each client's current SourceMod language whenever a message needs it.
+ * 7. Use native SourceMod phrase files for all player-facing text (12 RBS languages).
+ * 8. Use %T with the actual recipient; do not maintain language-selection arrays.
  * 9. Keep the L4D chat color formatting established by l4d2_rbs_announce.
- * 10. This plugin owns MOTD display, join-group warnings, automatic MOTD situations and the saferoom-exit membership roster.
+ * 10. This plugin owns MOTD display, group invitations, automatic MOTD situations and the saferoom-exit membership roster and hint.
  * 11. Do not register sm_groupcheck here; l4d2_rbs_pdata owns manual group validation.
  * 12. MOTD situations only use RBSPData_IsMember; the saferoom roster may also read pdata rank and points.
  * 13. Do not connect to databases or SteamWorks; all shared player data belongs to l4d2_rbs_pdata.
- * 14. Do not expose natives or register a shared library.
+ * 14. Do not expose natives or register a shared library; consume RBS_TAB_ShowPanel as an optional native.
+ * 15. Send localized chat through MultiColors C_SayText2 with USERMSG_BLOCKHOOKS.
+ * 16. Show the private post-MOTD hint for up to 120 seconds only for unconfirmed members; !motdtest may force it.
+ * 17. Show one private saferoom-exit hint to unconfirmed members; do not send recurring group reminders.
+ * 18. Keep MOTD_GroupJoinHint to exactly two lines, max 70 Unicode characters per line in all 12 locales.
+ * 19. Line 1 invites players to join and enjoy perks; line 2 explains how to open H and join the Steam Group.
  */
 
+// Version 1.45 - Replace the custom FastDL laugh MP3 with the native L4D2 female infected rage sound.
+// Version 1.44 - Simplify group chat invitations, add a private saferoom-exit hint, and validate the 70-character line limit.
+// Version 1.43 - Remove TAB chat tips and open the RBS TAB panel after the saferoom roster.
+// Version 1.41 - Simplify the post-MOTD hint to the first action only; all 12 locales use two lines of max 70 characters.
+// Version 1.34 - Remove all recurring group reminders; extend the one-time post-MOTD hint to 120 seconds.
+// Version 1.28 - Let !motdtest force the post-close hint for testing, even when PData confirms membership.
+// Version 1.27 - Explicitly convert translated \n escapes to real line breaks before displaying hint text.
+// Version 1.26 - Keep the private post-MOTD membership hint visible for 60 seconds using PrintHintText refreshes.
+// Version 1.25 - Show member TAB tips only after the automatic saferoom roster, once per round.
+// Version 1.24 - Merge TAB tip phrases into the canonical MOTD translation file.
+// Version 1.23 - Own the two localized TAB hold tips (members only; independent 300-second cooldown).
+// Version 1.22 - Match RBS TAB chat prefix and roster colors while preserving hook-bypassing chat.
+// Version 1.21 - Native 12-language localization, hook-bypassing chat, and a private post-MOTD membership hint.
 // Version 1.20 - Move the saferoom-exit roster back into MOTD without opening the MOTD there, and trigger MOTD for the survivor who first startles the Witch.
 
 #include <sourcemod>
@@ -27,10 +45,15 @@
 #include <left4dhooks>
 #include <multicolors>
 #include <l4d2_rbs_pdata>
+#include <l4d2_rbs_tab>
 
-#define PLUGIN_VERSION "1.20"
+#define PLUGIN_VERSION "1.45"
+#define CHAT_PREFIX "\x05[RBS MOTD]\x01"
 
-#define GROUP_HINT_INTERVAL 180.0
+#define MOTD_INPUT_GRACE 1.0
+#define MOTD_CLOSE_HINT_DELAY 0.25
+#define MOTD_CLOSE_HINT_DURATION 120.0
+#define MOTD_CLOSE_HINT_REFRESH 3.0
 #define AFK_MOTD_RETRY_INTERVAL 0.10
 #define AFK_MOTD_RETRY_WINDOW 5.0
 #define BOOMER_MOTD_DEDUPE_WINDOW 2.0
@@ -40,40 +63,8 @@
 #define PLAYER_LIST_SEPARATOR_LENGTH 78
 
 #define RBS_MOTD_LOG_FILE "logs/l4d2_rbs_motd.log"
-#define GROUP_URL "https://steamcommunity.com/groups/ribserver"
-#define CAT_SOUND_DOWNLOAD "sound/rbs/rbs-cat-laugh.mp3"
-#define CAT_SOUND_PLAY "rbs/rbs-cat-laugh.mp3"
+#define MOTD_LAUGH_SOUND "npc/infected/action/rage/female/rage_50.wav"
 
-
-enum MotdLanguage
-{
-    Language_English = 0,
-    Language_Portuguese,
-    Language_Spanish,
-    Language_Count
-};
-
-
-char g_sSaferoomRosterNonMembersLabel[Language_Count][64] =
-{
-    "Not members:",
-    "Não membros:",
-    "No miembros:"
-};
-
-char g_sSaferoomRosterThanks[Language_Count][160] =
-{
-    "\x05[RBS MOTD]\x01 \x03Thank you for being a member!\x01",
-    "\x05[RBS MOTD]\x01 \x03Obrigado por ser membro!\x01",
-    "\x05[RBS MOTD]\x01 \x03¡Gracias por ser miembro!\x01"
-};
-
-char g_sSaferoomRosterBenefits[Language_Count][192] =
-{
-    "\x05[RBS MOTD]\x01 Join the group for \x03rank, voting and friendly-fire protection\x01!",
-    "\x05[RBS MOTD]\x01 Entre no grupo para ter \x03rank, votação e proteção contra fogo amigo\x01!",
-    "\x05[RBS MOTD]\x01 Entra al grupo para obtener \x03rango, votación y protección contra fuego amigo\x01!"
-};
 
 public Plugin myinfo =
 {
@@ -86,54 +77,22 @@ public Plugin myinfo =
 
 char g_sRbsMotdLogPath[PLATFORM_MAX_PATH];
 
-Handle g_hGroupHintTimer[MAXPLAYERS + 1];
+Handle g_hPostMotdHintTimer[MAXPLAYERS + 1];
+bool g_bAwaitingMotdClose[MAXPLAYERS + 1];
+bool g_bMotdInputWasActive[MAXPLAYERS + 1];
+bool g_bForcePostMotdHintForTest[MAXPLAYERS + 1];
+float g_fMotdInputAfter[MAXPLAYERS + 1];
+float g_fPostMotdHintUntil[MAXPLAYERS + 1];
 float g_fNextBoomerMotdAllowed[MAXPLAYERS + 1];
 
 bool g_bSaferoomExitSignaled = false;
 bool g_bLeftSafeAreaOccurred = false;
 
-char g_sJoinChatLine1[Language_Count][192] =
+public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max)
 {
-    "\x05[RBS MOTD]\x01 Join the Steam group for \x03rank, voting and friendly-fire protection\x01!",
-    "\x05[RBS MOTD]\x01 Entre no grupo Steam para ter \x03rank, votação e proteção contra fogo amigo\x01!",
-    "\x05[RBS MOTD]\x01 Entra al grupo de Steam para obtener \x03rango, votación y protección contra fuego amigo\x01!"
-};
-
-char g_sJoinChatLine2[Language_Count][160] =
-{
-    "\x05[RBS MOTD]\x01 Join here: \x04%s\x01",
-    "\x05[RBS MOTD]\x01 Entre aqui: \x04%s\x01",
-    "\x05[RBS MOTD]\x01 Entra aquí: \x04%s\x01"
-};
-
-char g_sJoinChatLine3[Language_Count][192] =
-{
-    "\x05[RBS MOTD]\x01 After joining, use \x04!groupcheck\x01 to validate your status.",
-    "\x05[RBS MOTD]\x01 Depois de entrar, use \x04!groupcheck\x01 para validar seu status.",
-    "\x05[RBS MOTD]\x01 Después de entrar, usa \x04!groupcheck\x01 para validar tu estado."
-};
-
-char g_sJoinHint[Language_Count][192] =
-{
-    "Press H to reopen the group page.\nJoin for rank, voting and friendly-fire protection.",
-    "Pressione H para reabrir a página do grupo.\nEntre para ter rank, votação e proteção contra fogo amigo.",
-    "Pulsa H para reabrir la página del grupo.\nEntra para obtener rango, votación y protección contra fuego amigo."
-};
-
-char g_sMotdTestSoundSending[Language_Count][192] =
-{
-    "\x05[RBS MOTD]\x01 TEST: Sending cat laugh: \x04%s\x01",
-    "\x05[RBS MOTD]\x01 TESTE: Enviando risada do gato: \x04%s\x01",
-    "\x05[RBS MOTD]\x01 PRUEBA: Enviando risa del gato: \x04%s\x01"
-};
-
-char g_sMotdTestSoundSent[Language_Count][160] =
-{
-    "\x05[RBS MOTD]\x01 TEST: Client \x04play\x01 command sent.",
-    "\x05[RBS MOTD]\x01 TESTE: Comando \x04play\x01 enviado ao cliente.",
-    "\x05[RBS MOTD]\x01 PRUEBA: Comando \x04play\x01 enviado al cliente."
-};
-
+    MarkNativeAsOptional("RBS_TAB_ShowPanel");
+    return APLRes_Success;
+}
 
 
 public void OnPluginStart()
@@ -143,6 +102,9 @@ public void OnPluginStart()
     {
         SetFailState("This plugin is for Left 4 Dead 2 only.");
     }
+
+    LoadTranslations("l4d2_rbs_motd.phrases");
+    PrecacheSound(MOTD_LAUGH_SOUND, true);
 
     BuildPath(Path_SM, g_sRbsMotdLogPath, sizeof(g_sRbsMotdLogPath), RBS_MOTD_LOG_FILE);
 
@@ -157,7 +119,14 @@ public void OnPluginStart()
     HookEvent("jockey_ride", Event_SpecialVictim, EventHookMode_Post);
     HookEvent("charger_carry_start", Event_SpecialVictim, EventHookMode_Post);
 
-    RegConsoleCmd("sm_motdtest", Command_MotdTest, "Test the RBS MOTD and cat laugh for yourself.");
+    RegConsoleCmd("sm_motdtest", Command_MotdTest, "Test the RBS MOTD and infected laugh for yourself.");
+
+    // Not all L4D2 clients/panels send this close command. Retain the
+    // native MOTD and also observe fresh gameplay input after opening it.
+    if (!AddCommandListener(Command_MotdClosed, "closed_htmlpage"))
+    {
+        RbsMotdLog("MOTD_CLOSE", "Close command listener unavailable; using gameplay input fallback.");
+    }
 
     for (int client = 1; client <= MaxClients; client++)
     {
@@ -178,7 +147,7 @@ public void OnPluginEnd()
 
     for (int client = 1; client <= MaxClients; client++)
     {
-        StopGroupHintTimer(client);
+        ResetClientState(client);
     }
 
 }
@@ -192,15 +161,13 @@ public void OnMapStart()
         g_fNextBoomerMotdAllowed[client] = 0.0;
     }
 
-    // FastDL-only file: intentionally do NOT check FileExists() and do NOT precache it.
-    // AddFileToDownloadsTable() places the relative path in the Source downloadables
-    // string table. The client then fetches it from FastDL URL. Playback is done
-    // client-side with the "play" command, so the game server does not need the MP3.
-    AddFileToDownloadsTable(CAT_SOUND_DOWNLOAD);
+    // This sound is already included with Left 4 Dead 2; precache it directly.
+    // No FastDL download entry is required.
+    PrecacheSound(MOTD_LAUGH_SOUND, true);
     RbsMotdLog(
         "SOUND",
-        "Registered client download path \"%s\".",
-        CAT_SOUND_DOWNLOAD
+        "Precaching native L4D2 sound \"%s\".",
+        MOTD_LAUGH_SOUND
     );
 }
 
@@ -255,6 +222,8 @@ public Action OnPlayerRunCmd(
     int &weapon
 )
 {
+    CheckMotdCloseInput(client, buttons, vel);
+
     if (g_bLeftSafeAreaOccurred || !g_bSaferoomExitSignaled)
     {
         return Plugin_Continue;
@@ -299,7 +268,7 @@ void ResetClientState(int client)
         return;
     }
 
-    StopGroupHintTimer(client);
+    StopMotdCloseTracking(client);
     g_fNextBoomerMotdAllowed[client] = 0.0;
 }
 
@@ -479,28 +448,22 @@ void BroadcastSaferoomMembershipRoster()
             continue;
         }
 
-        MotdLanguage language = GetMotdLanguage(recipient);
-
         if (memberCount > 0)
         {
-            CPrintToChat(
-                recipient,
-                "%s",
-                g_sSaferoomRosterThanks[language]
-            );
+            MotdChat(recipient, 0, "%s %T", CHAT_PREFIX, "MOTD_Thanks", recipient);
         }
 
-        CPrintToChat(recipient, "\x05%s\x01", separator);
+        MotdChat(recipient, 0, "\x05%s\x01", separator);
 
         int firstNonMember = 0;
         int listedNonMembers = 0;
-        char nonMemberLine[1024];
+        char nonMemberLine[(MAXPLAYERS + 1) * (MAX_NAME_LENGTH + 4) + 128];
 
         FormatEx(
             nonMemberLine,
             sizeof(nonMemberLine),
-            "\x01%s ",
-            g_sSaferoomRosterNonMembersLabel[language]
+            "\x01%T ",
+            "MOTD_NonMembers", recipient
         );
 
         for (int index = 0; index < playerCount; index++)
@@ -511,26 +474,19 @@ void BroadcastSaferoomMembershipRoster()
             {
                 int points = RBSPData_GetPoints(player);
 
+                char memberName[MAX_NAME_LENGTH];
+                GetSafeRosterName(player, memberName, sizeof(memberName));
+                char pointsText[128];
+                FormatEx(pointsText, sizeof(pointsText), "%T", "MOTD_RosterPoints", recipient, points);
+
                 if (ranks[index] != RBS_PDATA_RANK_UNAVAILABLE)
                 {
-                    CPrintToChatEx(
-                        recipient,
-                        player,
-                        "\x04#%d\x01 {teamcolor}%N {default}(\x05%dpts\x01)",
-                        ranks[index],
-                        player,
-                        points
-                    );
+                    MotdChat(recipient, player, "\x04#%d\x01 \x03%s\x01 \x05%s\x01",
+                        ranks[index], memberName, pointsText);
                 }
                 else
                 {
-                    CPrintToChatEx(
-                        recipient,
-                        player,
-                        "{teamcolor}%N {default}(\x05%dpts\x01)",
-                        player,
-                        points
-                    );
+                    MotdChat(recipient, player, "\x03%s\x01 \x05%s\x01", memberName, pointsText);
                 }
 
                 continue;
@@ -548,7 +504,7 @@ void BroadcastSaferoomMembershipRoster()
             FormatEx(
                 namePart,
                 sizeof(namePart),
-                "%s{teamcolor}%s{default}",
+                "%s\x03%s\x01",
                 listedNonMembers > 0 ? " " : "",
                 safeName
             );
@@ -559,19 +515,16 @@ void BroadcastSaferoomMembershipRoster()
 
         if (firstNonMember > 0)
         {
-            CPrintToChatEx(recipient, firstNonMember, "%s", nonMemberLine);
+            MotdChat(recipient, firstNonMember, "%s", nonMemberLine);
         }
 
-        CPrintToChat(recipient, "\x05%s\x01", separator);
+        MotdChat(recipient, 0, "\x05%s\x01", separator);
 
-        if (nonMemberCount > 0)
+        if (nonMemberCount > 0 && !RBSPData_IsMember(recipient))
         {
-            CPrintToChat(
-                recipient,
-                "%s",
-                g_sSaferoomRosterBenefits[language]
-            );
+            MotdChat(recipient, 0, "%s %T", CHAT_PREFIX, "MOTD_JoinBenefits", recipient);
         }
+
     }
 
     RbsMotdLog(
@@ -580,6 +533,73 @@ void BroadcastSaferoomMembershipRoster()
         playerCount,
         memberCount,
         nonMemberCount
+    );
+
+    // Send member TAB instructions separately from the roster composition.
+    // This still runs when nonMemberCount is zero (all players are members).
+    OpenTabPanelForPlayers();
+
+    // Give each unconfirmed human a private two-line group invitation once
+    // when the first active Survivor leaves the starting saferoom.
+    ShowSaferoomExitHintsForNonMembers();
+}
+
+void ShowSaferoomExitHintsForNonMembers()
+{
+    int recipients = 0;
+
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!IsClientReadyForMotd(client) || RBSPData_IsMember(client))
+        {
+            continue;
+        }
+
+        PrintLocalizedHint(client, "MOTD_GroupJoinHint");
+        recipients++;
+    }
+
+    RbsMotdLog(
+        "SAFEROOM_HINT",
+        "Displayed the private two-line Steam Group hint to %d unconfirmed human players.",
+        recipients
+    );
+}
+
+void OpenTabPanelForPlayers()
+{
+    if (GetFeatureStatus(FeatureType_Native, "RBS_TAB_ShowPanel") != FeatureStatus_Available)
+    {
+        RbsMotdLog(
+            "TAB_PANEL",
+            "RBS_TAB_ShowPanel is unavailable; ensure l4d2_rbs_tab v1.69 or newer is loaded."
+        );
+        return;
+    }
+
+    int recipients = 0;
+
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!IsHumanClient(client))
+        {
+            continue;
+        }
+
+        RBS_TAB_ShowPanel(client);
+        recipients++;
+
+        RbsMotdLogClient(
+            client,
+            "TAB_PANEL",
+            "Opened the RBS TAB panel after the saferoom membership roster."
+        );
+    }
+
+    RbsMotdLog(
+        "TAB_PANEL",
+        "Opened the RBS TAB panel for %d human players; membership is checked by TAB when an option is selected.",
+        recipients
     );
 }
 
@@ -700,14 +720,12 @@ public Action Command_MotdTest(int client, int args)
         return Plugin_Handled;
     }
 
-    MotdLanguage language = GetMotdLanguage(client);
-
-    RbsMotdLogClient(client, "MOTD_TEST", "Manual !motdtest requested.");
-    CPrintToChat(client, g_sMotdTestSoundSending[language], CAT_SOUND_PLAY);
-    PlayCatLaugh(client);
-    CPrintToChat(client, "%s", g_sMotdTestSoundSent[language]);
+    RbsMotdLogClient(client, "MOTD_TEST", "Manual !motdtest requested; forcing post-close hint test regardless of PData membership.");
+    MotdChat(client, 0, "%s %T", CHAT_PREFIX, "MOTD_TestSoundSending", client, MOTD_LAUGH_SOUND);
+    PlayMotdLaugh(client);
+    MotdChat(client, 0, "%s %T", CHAT_PREFIX, "MOTD_TestSoundSent", client);
     SendJoinGroupWarning(client);
-    FakeClientCommandEx(client, "motd");
+    OpenTrackedMotd(client, true);
     return Plugin_Handled;
 }
 
@@ -730,7 +748,7 @@ void HandleMotdSituation(int client, const char[] reason)
 
     if (isMember)
     {
-        StopGroupHintTimer(client);
+            StopMotdCloseTracking(client);
         return;
     }
 
@@ -745,116 +763,305 @@ void ShowMotdForConfirmedNonMember(int client, const char[] reason)
         return;
     }
 
-    // MOTD + cat laugh are one behavior: every automatic situation that
+    // MOTD + laugh are one behavior: every automatic situation that
     // opens the MOTD also plays the sound first.
     RbsMotdLogClient(client, "MOTD", "Opening MOTD reason=\"%s\".", reason);
-    PlayCatLaugh(client);
+    PlayMotdLaugh(client);
     SendJoinGroupWarning(client);
-    FakeClientCommandEx(client, "motd");
-    StartGroupHintTimer(client);
+    OpenTrackedMotd(client);
 }
 
-void PlayCatLaugh(int client)
+void PlayMotdLaugh(int client)
 {
     if (!IsClientReadyForMotd(client))
     {
         return;
     }
 
-    ClientCommand(client, "play \"%s\"", CAT_SOUND_PLAY);
-    RbsMotdLogClient(client, "SOUND", "Requested client playback of \"%s\".", CAT_SOUND_PLAY);
-}
-
-void StartGroupHintTimer(int client)
-{
-    if (client <= 0 || client > MaxClients || g_hGroupHintTimer[client] != null)
-    {
-        return;
-    }
-
-    g_hGroupHintTimer[client] = CreateTimer(
-        GROUP_HINT_INTERVAL,
-        Timer_GroupHint,
-        GetClientUserId(client),
-        TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE
+    EmitSoundToClient(
+        client,
+        MOTD_LAUGH_SOUND,
+        client,
+        SNDCHAN_AUTO,
+        SNDLEVEL_NORMAL,
+        SND_NOFLAGS,
+        1.0
     );
+    RbsMotdLogClient(client, "SOUND", "Played native L4D2 sound \"%s\" privately.", MOTD_LAUGH_SOUND);
 }
 
-void StopGroupHintTimer(int client)
-{
-    if (client <= 0 || client > MaxClients || g_hGroupHintTimer[client] == null)
-    {
-        return;
-    }
 
-    delete g_hGroupHintTimer[client];
-    g_hGroupHintTimer[client] = null;
+// Keep the native MOTD command, including the server's configured page.
+void OpenTrackedMotd(int client, bool forcePostCloseHintForTest = false)
+{
+    StopMotdCloseTracking(client);
+    g_bForcePostMotdHintForTest[client] = forcePostCloseHintForTest;
+    if (!RBSPData_IsMember(client) || forcePostCloseHintForTest)
+    {
+        g_bAwaitingMotdClose[client] = true;
+        // Require fresh input, not movement already held when the panel opens.
+        g_bMotdInputWasActive[client] = true;
+        g_fMotdInputAfter[client] = GetGameTime() + MOTD_INPUT_GRACE;
+        if (forcePostCloseHintForTest)
+        {
+            RbsMotdLogClient(client, "MOTD_CLOSE", "Awaiting dismissal; !motdtest override will show the post-close hint even for a confirmed member.");
+        }
+        else
+        {
+            RbsMotdLogClient(client, "MOTD_CLOSE", "Awaiting dismissal; close command or fresh gameplay input.");
+        }
+    }
+    else
+    {
+        RbsMotdLogClient(client, "MOTD_CLOSE", "Post-close recruitment hint not armed: PData confirms membership.");
+    }
+    FakeClientCommandEx(client, "motd");
 }
 
-public Action Timer_GroupHint(Handle timer, any userid)
+void StopMotdCloseTracking(int client)
 {
-    int client = GetClientOfUserId(userid);
-    if (!IsClientReadyForMotd(client))
+    if (g_hPostMotdHintTimer[client] != null)
     {
-        ClearGroupHintTimerReference(timer);
-        return Plugin_Stop;
+        delete g_hPostMotdHintTimer[client];
+        g_hPostMotdHintTimer[client] = null;
     }
+    g_bAwaitingMotdClose[client] = false;
+    g_bMotdInputWasActive[client] = false;
+    g_bForcePostMotdHintForTest[client] = false;
+    g_fMotdInputAfter[client] = 0.0;
+    g_fPostMotdHintUntil[client] = 0.0;
+}
 
-    if (RBSPData_IsMember(client))
+public Action Command_MotdClosed(int client, const char[] command, int argc)
+{
+    if (IsClientReadyForMotd(client) && g_bAwaitingMotdClose[client])
     {
-        ClearGroupHintTimerReference(timer);
-        return Plugin_Stop;
+        QueuePostMotdHint(client, "closed_htmlpage");
     }
-
-    SendJoinGroupWarning(client);
+    // Never change or block the game's dismissal command.
     return Plugin_Continue;
 }
 
-void ClearGroupHintTimerReference(Handle timer)
+void CheckMotdCloseInput(int client, int buttons, float vel[3])
 {
-    for (int client = 1; client <= MaxClients; client++)
+    if (client <= 0 || client > MaxClients || !g_bAwaitingMotdClose[client]
+        || g_hPostMotdHintTimer[client] != null || !IsClientReadyForMotd(client))
     {
-        if (g_hGroupHintTimer[client] == timer)
+        return;
+    }
+
+    bool active = DidClientStartMoving(buttons, vel);
+    bool freshInput = active && !g_bMotdInputWasActive[client];
+    g_bMotdInputWasActive[client] = active;
+    if (GetGameTime() >= g_fMotdInputAfter[client] && freshInput)
+    {
+        QueuePostMotdHint(client, "gameplay_input_fallback");
+    }
+}
+
+void QueuePostMotdHint(int client, const char[] reason)
+{
+    if (!g_bAwaitingMotdClose[client] || g_hPostMotdHintTimer[client] != null)
+    {
+        return;
+    }
+    if (RBSPData_IsMember(client) && !g_bForcePostMotdHintForTest[client])
+    {
+        StopMotdCloseTracking(client);
+        return;
+    }
+
+    g_hPostMotdHintTimer[client] = CreateTimer(
+        MOTD_CLOSE_HINT_DELAY, Timer_PostMotdHint, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
+    RbsMotdLogClient(client, "MOTD_CLOSE", "Dismissal signal: %s; queued private hint.", reason);
+}
+
+public Action Timer_PostMotdHint(Handle timer, any userid)
+{
+    int client = GetClientOfUserId(userid);
+    if (client <= 0 || client > MaxClients || g_hPostMotdHintTimer[client] != timer)
+    {
+        return Plugin_Stop;
+    }
+
+    g_hPostMotdHintTimer[client] = null;
+    g_bAwaitingMotdClose[client] = false;
+    g_bMotdInputWasActive[client] = false;
+    g_fMotdInputAfter[client] = 0.0;
+
+    if (!IsClientReadyForMotd(client)
+        || (RBSPData_IsMember(client) && !g_bForcePostMotdHintForTest[client]))
+    {
+        g_bForcePostMotdHintForTest[client] = false;
+        g_fPostMotdHintUntil[client] = 0.0;
+        return Plugin_Stop;
+    }
+
+    // PrintHintText is refreshed periodically because the game hint expires.
+    // The timer is private to this client and stops after 120 seconds or membership validation.
+    g_fPostMotdHintUntil[client] = GetGameTime() + MOTD_CLOSE_HINT_DURATION;
+    PrintLocalizedHint(client, "MOTD_GroupJoinHint");
+
+    g_hPostMotdHintTimer[client] = CreateTimer(
+        MOTD_CLOSE_HINT_REFRESH,
+        Timer_RepeatPostMotdHint,
+        GetClientUserId(client),
+        TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE
+    );
+
+    RbsMotdLogClient(
+        client,
+        "MOTD_CLOSE",
+        "Displayed private post-MOTD membership hint for %.0f seconds; refresh interval %.1f seconds.",
+        MOTD_CLOSE_HINT_DURATION,
+        MOTD_CLOSE_HINT_REFRESH
+    );
+    return Plugin_Stop;
+}
+
+
+public Action Timer_RepeatPostMotdHint(Handle timer, any userid)
+{
+    int client = GetClientOfUserId(userid);
+    if (client <= 0 || client > MaxClients || g_hPostMotdHintTimer[client] != timer)
+    {
+        return Plugin_Stop;
+    }
+
+    if (!IsClientReadyForMotd(client)
+        || (RBSPData_IsMember(client) && !g_bForcePostMotdHintForTest[client])
+        || GetGameTime() >= g_fPostMotdHintUntil[client])
+    {
+        g_hPostMotdHintTimer[client] = null;
+        g_bForcePostMotdHintForTest[client] = false;
+        g_fPostMotdHintUntil[client] = 0.0;
+        RbsMotdLogClient(client, "MOTD_CLOSE", "Stopped private post-MOTD hint refresh.");
+        return Plugin_Stop;
+    }
+
+    PrintLocalizedHint(client, "MOTD_GroupJoinHint");
+    return Plugin_Continue;
+}
+
+// Translate first, then normalize the literal \n sequence. This guarantees real line breaks
+// even if the phrase loader preserves the escape characters as text.
+bool IsHintWithinLimits(const char[] hint, int &lineCount, int &longestLine)
+{
+    lineCount = 1;
+    longestLine = 0;
+    int currentLineLength = 0;
+
+    // Count UTF-8 code points, not bytes, so accented and CJK text are handled
+    // consistently with the 70-character limit.
+    for (int index = 0; hint[index] != '\0'; index++)
+    {
+        if (hint[index] == '\n')
         {
-            g_hGroupHintTimer[client] = null;
-            return;
+            if (currentLineLength > longestLine)
+            {
+                longestLine = currentLineLength;
+            }
+
+            currentLineLength = 0;
+            lineCount++;
+            continue;
+        }
+
+        if ((hint[index] & 0xC0) != 0x80)
+        {
+            currentLineLength++;
         }
     }
+
+    if (currentLineLength > longestLine)
+    {
+        longestLine = currentLineLength;
+    }
+
+    return lineCount == 2 && longestLine <= 70;
+}
+
+void PrintLocalizedHint(int client, const char[] phrase)
+{
+    if (!IsClientReadyForMotd(client))
+    {
+        return;
+    }
+
+    char hint[512];
+    Format(hint, sizeof(hint), "%T", phrase, client);
+    ReplaceString(hint, sizeof(hint), "\\n", "\n");
+
+    int lineCount;
+    int longestLine;
+    if (!IsHintWithinLimits(hint, lineCount, longestLine))
+    {
+        RbsMotdLogClient(
+            client,
+            "HINT",
+            "Skipped invalid phrase \"%s\": expected exactly 2 lines, max 70 Unicode characters per line; found %d lines and max %d characters.",
+            phrase,
+            lineCount,
+            longestLine
+        );
+        return;
+    }
+
+    PrintHintText(client, "%s", hint);
 }
 
 void SendJoinGroupWarning(int client)
 {
-    MotdLanguage language = GetMotdLanguage(client);
-
-    char joinLine[256];
-    FormatEx(joinLine, sizeof(joinLine), g_sJoinChatLine2[language], GROUP_URL);
-
-    CPrintToChat(client, "%s", g_sJoinChatLine1[language]);
-    CPrintToChat(client, "%s", joinLine);
-    CPrintToChat(client, "%s", g_sJoinChatLine3[language]);
-    PrintHintText(client, "%s", g_sJoinHint[language]);
+    // Keep recruitment chat concise; the hint carries the join instructions.
+    MotdChat(client, 0, "%s %T", CHAT_PREFIX, "MOTD_JoinBenefits", client);
 }
 
-MotdLanguage GetMotdLanguage(int client)
+// All localized chat must bypass usermessage hooks, including separators.
+// MultiColors C_SayText2 uses USERMSG_RELIABLE | USERMSG_BLOCKHOOKS.
+void MotdChat(int recipient, int author, const char[] format, any ...)
 {
-    int language = GetClientLanguage(client);
+    if (!IsHumanClient(recipient)) return;
 
-    char code[16];
-    char languageName[64];
-    GetLanguageInfo(language, code, sizeof(code), languageName, sizeof(languageName));
+    char message[(MAXPLAYERS + 1) * (MAX_NAME_LENGTH + 4) + 128];
+    VFormat(message, sizeof(message), format, 4);
+    ReplaceString(message, sizeof(message), "{teamcolor}", "\x03");
+    ReplaceString(message, sizeof(message), "{yellow}", "\x04");
+    ReplaceString(message, sizeof(message), "{green}", "\x04");
+    ReplaceString(message, sizeof(message), "{olive}", "\x05");
+    ReplaceString(message, sizeof(message), "{default}", "\x01");
 
-    if (StrEqual(code, "bp", false)
-        || StrContains(code, "pt", false) == 0)
+    // Keep UTF-8 characters and the active color intact when wrapping.
+    int length = strlen(message);
+    int offset = 0;
+    char color = '\x01';
+    while (offset < length)
     {
-        return Language_Portuguese;
+        char packet[MAX_MESSAGE_LENGTH];
+        int written = 0;
+        packet[written++] = '\x01';
+        if (color != '\x01') packet[written++] = color;
+        int available = sizeof(packet) - written - 1;
+        int end = offset + available;
+        if (end > length) end = length;
+        if (end < length)
+        {
+            while (end > offset && (message[end] & 0xC0) == 0x80) end--;
+            int space = end;
+            while (space > offset && message[space] != ' ') space--;
+            if (space > offset + available / 2) end = space;
+        }
+        if (end <= offset) break;
+        for (int i = offset; i < end; i++)
+        {
+            char c = message[i];
+            packet[written++] = c;
+            if (c == '\x01' || c == '\x03' || c == '\x04' || c == '\x05') color = c;
+        }
+        packet[written] = '\0';
+        C_SayText2(recipient, author, packet);
+        offset = end;
+        while (offset < length && message[offset] == ' ') offset++;
     }
-
-    if (StrContains(code, "es", false) == 0)
-    {
-        return Language_Spanish;
-    }
-
-    return Language_English;
 }
 
 bool IsClientReadyForMotd(int client)

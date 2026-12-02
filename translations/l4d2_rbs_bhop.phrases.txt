@@ -1,0 +1,34 @@
+"Phrases"
+{
+    "BHOP_HintActivated"
+    {
+        "en"          "[RBS BHOP] Bunny hop is active. Keep jumping to maintain it."
+        "pt"          "[RBS BHOP] Bunny hop ativo. Continue pulando para mantê-lo."
+        "pt_p"        "[RBS BHOP] Bunny hop ativo. Continua a saltar para o manter."
+        "es"          "[RBS BHOP] Bunny hop activo. Sigue saltando para mantenerlo."
+        "las"         "[RBS BHOP] Bunny hop activo. Sigue saltando para mantenerlo."
+        "ru"          "[RBS BHOP] BHOP активен. Продолжай прыгать."
+        "chi"         "[RBS BHOP] BHOP 已激活，继续跳跃以保持。"
+        "zho"         "[RBS BHOP] BHOP 已啟動，繼續跳躍以維持。"
+        "de"          "[RBS BHOP] Bunnyhop aktiv. Spring weiter, um ihn zu halten."
+        "fr"          "[RBS BHOP] Bunny hop actif. Continuez à sauter pour le garder."
+        "jp"          "[RBS BHOP] BHOP発動。ジャンプを続けて維持。"
+        "ko"          "[RBS BHOP] BHOP 활성화. 계속 점프해 유지하세요."
+    }
+
+    "BHOP_HintDeactivated"
+    {
+        "en"          "[RBS BHOP] Bunny hop is no longer active."
+        "pt"          "[RBS BHOP] Bunny hop desativado."
+        "pt_p"        "[RBS BHOP] Bunny hop desativado."
+        "es"          "[RBS BHOP] Bunny hop desactivado."
+        "las"         "[RBS BHOP] Bunny hop desactivado."
+        "ru"          "[RBS BHOP] BHOP отключён."
+        "chi"         "[RBS BHOP] BHOP 已停止。"
+        "zho"         "[RBS BHOP] BHOP 已停止。"
+        "de"          "[RBS BHOP] Bunnyhop nicht mehr aktiv."
+        "fr"          "[RBS BHOP] Bunny hop désactivé."
+        "jp"          "[RBS BHOP] BHOP終了。"
+        "ko"          "[RBS BHOP] BHOP 비활성화."
+    }
+}

@@ -11,7 +11,7 @@
 #include <left4dhooks>
 #include <multicolors>
 
-#define PLUGIN_VERSION             "1.0.2"
+#define PLUGIN_VERSION             "1.0.3"
 
 #define MAXENTITIES                2048
 
@@ -50,21 +50,6 @@ bool g_bHasOldChargerAllowShove = false;
 float g_fPainPillsDecayRate = 0.27;
 float g_fNextPickupChatTime = 0.0;
 
-enum AnnouncementLanguage
-{
-    Language_English = 0,
-    Language_Portuguese,
-    Language_Spanish,
-    Language_Count
-};
-
-char g_sGnomePickupMessage[Language_Count][192] =
-{
-    "\x04[RBS GNOME]\x01 Shove the gnome into infected faces. They love it.",
-    "\x04[RBS GNOME]\x01 Empurre o gnomo na cara dos infectados. Eles adoram.",
-    "\x04[RBS GNOME]\x01 Empuja el gnomo contra la cara de los infectados. Les encanta."
-};
-
 public Plugin myinfo =
 {
     name = "l4d2_rbs_gnome",
@@ -89,6 +74,8 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 
 public void OnPluginStart()
 {
+    LoadTranslations("l4d2_rbs_gnome.phrases");
+
     HookEvent("round_start", Event_RoundStart, EventHookMode_PostNoCopy);
     HookEvent("round_end", Event_RoundEnd, EventHookMode_PostNoCopy);
     HookEvent("infected_death", Event_InfectedDeath, EventHookMode_Post);
@@ -206,31 +193,8 @@ public void OnWeaponEquipPost(int client, int weapon)
         if (!IsHumanSurvivor(recipient))
             continue;
 
-        AnnouncementLanguage language = GetAnnouncementLanguage(recipient);
-        CPrintToChat(recipient, "%s", g_sGnomePickupMessage[language]);
+        CPrintToChat(recipient, "%T", "Gnome_Pickup", recipient);
     }
-}
-
-AnnouncementLanguage GetAnnouncementLanguage(int client)
-{
-    int language = GetClientLanguage(client);
-
-    char code[16];
-    char languageName[64];
-    GetLanguageInfo(language, code, sizeof(code), languageName, sizeof(languageName));
-
-    if (StrEqual(code, "bp", false)
-        || StrContains(code, "pt", false) == 0)
-    {
-        return Language_Portuguese;
-    }
-
-    if (StrContains(code, "es", false) == 0)
-    {
-        return Language_Spanish;
-    }
-
-    return Language_English;
 }
 
 void ResetRuntimeState()

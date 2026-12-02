@@ -1,0 +1,49 @@
+// RBS Weapons gamedata: universal reload modifier and M60 no-drop patch.
+"Games"
+{
+    "left4dead2"
+    {
+        "Offsets"
+        {
+            // CTerrorWeapon::GetReloadDurationModifier virtual function.
+            // Values ported from the supplied WeaponHandling gamedata.
+            "CTerrorWeapon::GetReloadDurationModifier"
+            {
+                "windows"   "358"
+                "linux"     "359"
+            }
+
+            // CRifle_M60::PrimaryAttack no-drop patch byte.
+            "CRifle_M60::PrimaryAttack"
+            {
+                "linux"     "222"
+                "windows"   "271"
+            }
+        }
+
+        "Addresses"
+        {
+            "CRifle_M60::PrimaryAttack"
+            {
+                "windows"
+                {
+                    "signature" "CRifle_M60::PrimaryAttack"
+                }
+                "linux"
+                {
+                    "signature" "CRifle_M60::PrimaryAttack"
+                }
+            }
+        }
+
+        "Signatures"
+        {
+            "CRifle_M60::PrimaryAttack"
+            {
+                "library"   "server"
+                "linux"     "@_ZN10CRifle_M6013PrimaryAttackEv"
+                "windows"   "\x55\x8B\xEC\x51\x53\x56\x57\x8B\xF1\xE8\x2A\x2A\x2A\x2A\x80\xBE\x2A\x15\x00\x00\x00"
+            }
+        }
+    }
+}

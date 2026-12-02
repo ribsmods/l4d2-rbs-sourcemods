@@ -39,8 +39,10 @@
  * 33. RuleCheck* methods return a populated RbsRule on match or a zero-initialized RbsRule with an empty blockType when nothing matches.
  * 34. The command !unblock all deletes every rule owned by the caller.
  * 35. Preserve rule owners across map_transition as five-minute ghost owners so their rules protect the loading gap; remove an owner ghost before that owner is checked on reconnect and on explicit disconnect.
+ * 36. Keep diagnostic console output controlled by the global g_debug variable.
  */
 
+// Version 1.66 - Add console diagnostics for rule evaluation, connection blocks, countdowns, ghost owners and ping kicks.
 // Version 1.65 - Preserve transitioning players' rules for five minutes with ghost rule owners so early joiners cannot displace them during map loading.
 // Version 1.64 - Use l4d2_rbs_pdata for membership, points, rank and ping.
 // Version 1.63 - Add !unblock all to remove every rule owned by the caller.
@@ -51,7 +53,7 @@
 #include <l4d2_rbs_pdata>
 #include <multicolors>
 
-#define PLUGIN_VERSION "1.65"
+#define PLUGIN_VERSION "1.66"
 #define DATABASE_CONFIG "gamesdb"
 #define DATABASE_TABLE "rbsblock"
 #define RBS_BLOCK_LOG_FILE "logs/l4d2_rbs_block.log"
@@ -94,6 +96,8 @@ public Plugin myinfo =
     version = PLUGIN_VERSION,
     url = ""
 };
+
+bool g_debug = false;
 
 Database g_hDatabase = null;
 bool g_bDatabaseReady = false;
@@ -257,6 +261,7 @@ public void OnPluginStart()
     g_aGhostRuleOwnerSteamIds = new ArrayList(ByteCountToCells(32));
     g_aGhostRuleOwnerNames = new ArrayList(ByteCountToCells(MAX_NAME_LENGTH));
     RbsBlockLog("SYSTEM", "Plugin loaded: version=\"%s\" database=\"%s\" table=\"%s\".", PLUGIN_VERSION, DATABASE_CONFIG, DATABASE_TABLE);
+    RbsBlockDebug("Plugin loaded: version=%s debug=%d database=%s table=%s.", PLUGIN_VERSION, g_debug, DATABASE_CONFIG, DATABASE_TABLE);
 
     RegConsoleCmd("sm_block", Command_Block);
     HookEventEx("map_transition", Event_MapTransition, EventHookMode_PostNoCopy);
@@ -319,6 +324,7 @@ public void OnClientPutInServer(int client)
 
 public void OnClientPostAdminCheck(int client)
 {
+    RbsBlockDebug("OnClientPostAdminCheck: client=%d name=\"%N\" authorized=%d.", client, client, IsClientAuthorized(client));
     StartConnectionRuleCheck(client);
 }
 
@@ -329,7 +335,12 @@ public void OnClientDisconnect(int client)
         && client <= MaxClients
         && GetClientAuthId(client, AuthId_Steam2, steamId, sizeof(steamId), false))
     {
+        RbsBlockDebug("OnClientDisconnect: client=%d name=\"%N\" steamid=%s ghost_count=%d.", client, client, steamId, g_aGhostRuleOwnerSteamIds != null ? g_aGhostRuleOwnerSteamIds.Length : 0);
         DeleteGhostRuleOwner(steamId, "explicit disconnect");
+    }
+    else
+    {
+        RbsBlockDebug("OnClientDisconnect: client=%d Steam2 ID unavailable; no ghost lookup.", client);
     }
 
     ResetClientRuntimeState(client);
@@ -337,16 +348,19 @@ public void OnClientDisconnect(int client)
 
 public void Event_MapTransition(Event event, const char[] name, bool dontBroadcast)
 {
+    RbsBlockDebug("Event_MapTransition: capturing ghost rule owners.");
     CaptureGhostRuleOwners();
 }
 
 void CaptureGhostRuleOwners()
 {
+    RbsBlockDebug("CaptureGhostRuleOwners: begin; connected_clients=%d.", GetClientCount());
     ClearGhostRuleOwners("new map transition");
 
     if (!IsDatabaseUsableSilently())
     {
         RbsBlockLog("GHOST_RULE", "Skipped map-transition ghost capture because the database is not ready.");
+        RbsBlockDebug("CaptureGhostRuleOwners: skipped; database_ready=%d table_ready=%d handle_valid=%d.", g_bDatabaseReady, g_bTableReady, g_hDatabase != null);
         return;
     }
 
@@ -355,22 +369,28 @@ void CaptureGhostRuleOwners()
         char steamId[32];
         if (!GetClientSteam2Id(client, steamId, sizeof(steamId)))
         {
+            RbsBlockDebug("CaptureGhostRuleOwners: skip client=%d because Steam2 ID is unavailable.", client);
             continue;
         }
 
         ArrayList rules = ListPlayerRules(steamId);
         if (rules == null)
         {
+            RbsBlockDebug("CaptureGhostRuleOwners: ListPlayerRules returned null for client=%d steamid=%s.", client, steamId);
             continue;
         }
 
+        int ruleCount = rules.Length / 2;
         bool hasRules = rules.Length > 0;
         delete rules;
 
         if (!hasRules)
         {
+            RbsBlockDebug("CaptureGhostRuleOwners: client=%d steamid=%s has no rules.", client, steamId);
             continue;
         }
+
+        RbsBlockDebug("CaptureGhostRuleOwners: preserving client=%d name=\"%N\" steamid=%s rule_count=%d.", client, client, steamId, ruleCount);
 
         char playerName[MAX_NAME_LENGTH];
         GetClientName(client, playerName, sizeof(playerName));
@@ -386,6 +406,7 @@ void CaptureGhostRuleOwners()
     }
 
     int ghostCount = g_aGhostRuleOwnerSteamIds.Length;
+    RbsBlockDebug("CaptureGhostRuleOwners: captured %d ghost owner(s).", ghostCount);
     if (ghostCount == 0)
     {
         RbsBlockLog("GHOST_RULE", "Map transition captured no players with rules.");
@@ -473,8 +494,11 @@ void DeleteGhostRuleOwner(const char[] steamId, const char[] reason)
     int index = FindGhostRuleOwner(steamId);
     if (index == -1)
     {
+        RbsBlockDebug("DeleteGhostRuleOwner: no ghost for steamid=%s reason=\"%s\" ghost_count=%d.", steamId, reason, g_aGhostRuleOwnerSteamIds != null ? g_aGhostRuleOwnerSteamIds.Length : 0);
         return;
     }
+
+    RbsBlockDebug("DeleteGhostRuleOwner: removing ghost steamid=%s reason=\"%s\".", steamId, reason);
 
     char playerName[MAX_NAME_LENGTH];
     g_aGhostRuleOwnerNames.GetString(index, playerName, sizeof(playerName));
@@ -508,6 +532,7 @@ public void SQL_OnConnect(Handle owner, Handle hndl, const char[] error, any dat
 {
     if (hndl == null)
     {
+        RbsBlockDebug("SQL_OnConnect: database connection FAILED: %s.", error);
         LogError("[RBS BLOCK] Database connection failed: %s", error);
         RbsBlockLog("DATABASE_ERROR", "Connection failed: %s", error);
         g_bDatabaseReady = false;
@@ -522,6 +547,7 @@ public void SQL_OnConnect(Handle owner, Handle hndl, const char[] error, any dat
 
     g_hDatabase = view_as<Database>(hndl);
     g_bDatabaseReady = true;
+    RbsBlockDebug("SQL_OnConnect: connected successfully; configuration=%s.", DATABASE_CONFIG);
     RbsBlockLog("DATABASE", "Connected successfully with configuration=\"%s\".", DATABASE_CONFIG);
     EnsureDatabaseTable();
 }
@@ -560,6 +586,7 @@ public void SQL_OnTableEnsured(Database db, DBResultSet results, const char[] er
     }
 
     g_bTableReady = true;
+    RbsBlockDebug("SQL_OnTableEnsured: table ready=%s; starting connection checks for clients 1..%d.", DATABASE_TABLE, MaxClients);
     RbsBlockLog("DATABASE", "Table ready: %s.", DATABASE_TABLE);
 
     for (int client = 1; client <= MaxClients; client++)
@@ -570,6 +597,7 @@ public void SQL_OnTableEnsured(Database db, DBResultSet results, const char[] er
 
 public Action Command_Block(int client, int args)
 {
+    RbsBlockDebug("Command_Block: client=%d args=%d.", client, args);
     if (!CanUsePlayerCommand(client))
     {
         return Plugin_Handled;
@@ -589,6 +617,7 @@ public Action Command_Block(int client, int args)
     char blockType[MAX_BLOCK_TYPE_LENGTH];
     GetCmdArg(1, blockType, sizeof(blockType));
     NormalizeLowercase(blockType);
+    RbsBlockDebug("Command_Block: client=%d requested_type=%s.", client, blockType);
 
     if (StrEqual(blockType, "list"))
     {
@@ -764,6 +793,7 @@ void CreateNumberRule(int client, int args, const char[] blockType)
 
 public Action Command_Unblock(int client, int args)
 {
+    RbsBlockDebug("Command_Unblock: client=%d args=%d.", client, args);
     if (!CanUsePlayerCommand(client))
     {
         return Plugin_Handled;
@@ -783,6 +813,7 @@ public Action Command_Unblock(int client, int args)
     char blockType[MAX_BLOCK_TYPE_LENGTH];
     GetCmdArg(1, blockType, sizeof(blockType));
     NormalizeLowercase(blockType);
+    RbsBlockDebug("Command_Unblock: client=%d requested_type=%s.", client, blockType);
 
     if (StrEqual(blockType, "all"))
     {
@@ -1031,16 +1062,20 @@ bool CanUsePlayerCommand(int client)
 {
     if (client <= 0)
     {
+        RbsBlockDebug("CanUsePlayerCommand: denied client=%d because command was not issued in-game.", client);
         ReplyToCommand(client, "[RBS BLOCK] This command can only be used in-game.");
         return false;
     }
 
     if (!IsClientInGame(client) || IsFakeClient(client))
     {
+        RbsBlockDebug("CanUsePlayerCommand: denied client=%d because client is not an in-game human.", client);
         return false;
     }
 
-    if (!RBSPData_IsMember(client))
+    bool isMember = RBSPData_IsMember(client);
+    RbsBlockDebug("CanUsePlayerCommand: client=%d name=\"%N\" membership=%d.", client, client, isMember);
+    if (!isMember)
     {
         char command[32];
         GetCmdArg(0, command, sizeof(command));
@@ -1057,6 +1092,7 @@ bool IsDatabaseUsable(int client)
 {
     if (!g_bDatabaseReady || !g_bTableReady || g_hDatabase == null)
     {
+        RbsBlockDebug("IsDatabaseUsable: command denied client=%d database_ready=%d table_ready=%d handle_valid=%d.", client, g_bDatabaseReady, g_bTableReady, g_hDatabase != null);
         RbsPrint(client, g_sDatabaseNotReady[GetRbsLanguage(client)]);
         RbsBlockLogClient(client, "DATABASE", "Denied command because the database or table is not ready.");
         return false;
@@ -1081,6 +1117,7 @@ bool GetClientSteam2Id(int client, char[] steamId, int maxlen)
 
 void InsertOrUpdateRuleDatabase(int client, const char[] blockType, const char[] blockValue)
 {
+    RbsBlockDebug("InsertOrUpdateRuleDatabase: requested client=%d type=%s value=\"%s\".", client, blockType, blockValue);
     char ownerSteamId[32];
     if (!GetClientSteam2Id(client, ownerSteamId, sizeof(ownerSteamId)))
     {
@@ -1123,6 +1160,7 @@ void InsertOrUpdateRuleDatabase(int client, const char[] blockType, const char[]
     pack.WriteString(blockType);
     pack.WriteString(blockValue);
 
+    RbsBlockDebug("InsertOrUpdateRuleDatabase: queued replacement owner=%s type=%s value=\"%s\".", ownerSteamId, blockType, blockValue);
     g_hDatabase.Execute(transaction, SQL_OnSingletonRuleInserted, SQL_OnSingletonRuleInsertFailed, pack);
 }
 
@@ -1174,6 +1212,7 @@ public void SQL_OnSingletonRuleInsertFailed(Database db, any data, int numQuerie
 
 void InsertRuleDatabase(int client, const char[] blockType, const char[] blockValue)
 {
+    RbsBlockDebug("InsertRuleDatabase: requested client=%d type=%s value=\"%s\".", client, blockType, blockValue);
     char ownerSteamId[32];
     if (!GetClientSteam2Id(client, ownerSteamId, sizeof(ownerSteamId)))
     {
@@ -1202,6 +1241,7 @@ void InsertRuleDatabase(int client, const char[] blockType, const char[] blockVa
     pack.WriteCell(GetClientUserId(client));
     pack.WriteString(blockType);
     pack.WriteString(blockValue);
+    RbsBlockDebug("InsertRuleDatabase: queued insert owner=%s type=%s value=\"%s\".", ownerSteamId, blockType, blockValue);
     g_hDatabase.Query(SQL_OnRuleInserted, query, pack);
 }
 
@@ -1246,6 +1286,7 @@ public void SQL_OnRuleInserted(Database db, DBResultSet results, const char[] er
 
 void DeleteExactRule(int client, const char[] blockType, const char[] blockValue)
 {
+    RbsBlockDebug("DeleteExactRule: requested client=%d type=%s value=\"%s\".", client, blockType, blockValue);
     char ownerSteamId[32];
     if (!GetClientSteam2Id(client, ownerSteamId, sizeof(ownerSteamId)))
     {
@@ -1274,6 +1315,7 @@ void DeleteExactRule(int client, const char[] blockType, const char[] blockValue
     pack.WriteCell(GetClientUserId(client));
     pack.WriteString(blockType);
     pack.WriteString(blockValue);
+    RbsBlockDebug("DeleteExactRule: queued delete owner=%s type=%s value=\"%s\".", ownerSteamId, blockType, blockValue);
     g_hDatabase.Query(SQL_OnExactRuleDeleted, query, pack);
 }
 
@@ -1319,6 +1361,7 @@ public void SQL_OnExactRuleDeleted(Database db, DBResultSet results, const char[
 
 void DeleteSingletonRule(int client, const char[] blockType)
 {
+    RbsBlockDebug("DeleteSingletonRule: requested client=%d type=%s.", client, blockType);
     char ownerSteamId[32];
     if (!GetClientSteam2Id(client, ownerSteamId, sizeof(ownerSteamId)))
     {
@@ -1342,6 +1385,7 @@ void DeleteSingletonRule(int client, const char[] blockType)
     DataPack pack = new DataPack();
     pack.WriteCell(GetClientUserId(client));
     pack.WriteString(blockType);
+    RbsBlockDebug("DeleteSingletonRule: queued delete owner=%s type=%s.", ownerSteamId, blockType);
     g_hDatabase.Query(SQL_OnSingletonRuleDeleted, query, pack);
 }
 
@@ -1488,6 +1532,7 @@ void StartPingSampling()
         PING_SAMPLE_INTERVAL,
         PING_SAMPLE_COUNT,
         PING_KICK_INTERVAL);
+    RbsBlockDebug("StartPingSampling: interval=%.0f seconds sample_count=%d kick_interval=%.0f seconds.", PING_SAMPLE_INTERVAL, PING_SAMPLE_COUNT, PING_KICK_INTERVAL);
 }
 
 void StopPingSampling()
@@ -1520,19 +1565,25 @@ public Action Timer_KickHighPingPlayers(Handle timer)
 {
     if (timer != g_hPingKickTimer)
     {
+        RbsBlockDebug("Timer_KickHighPingPlayers: stopping stale timer.");
         return Plugin_Stop;
     }
 
+    RbsBlockDebug("Timer_KickHighPingPlayers: starting global ping-kick pass.");
     RbsRule lowestPingRule;
     lowestPingRule = GetLowestPlayersPingRule();
     if (lowestPingRule.blockType[0] == '\0')
     {
+        RbsBlockDebug("Timer_KickHighPingPlayers: no connected player owns a ping rule; no candidates can be kicked.");
         return Plugin_Continue;
     }
 
     int pingRuleValue = StringToInt(lowestPingRule.blockValue);
     ArrayList highPingPlayers = GetPlayersHighPing(pingRuleValue);
     int ruleOwnerClient = FindHumanClientBySteamId(lowestPingRule.ownerSteamId);
+    RbsBlockDebug("Timer_KickHighPingPlayers: selected lowest ping rule owner=%s owner_client=%d threshold=%d.", lowestPingRule.ownerSteamId, ruleOwnerClient, pingRuleValue);
+    RbsBlockDebug("Timer_KickHighPingPlayers: this global path does not apply per-owner exceptions or exclude the rule owner.");
+    RbsBlockDebug("Timer_KickHighPingPlayers: %d candidate(s) passed all samples for threshold=%d.", highPingPlayers.Length, pingRuleValue);
 
     for (int index = 0; index < highPingPlayers.Length; index++)
     {
@@ -1542,6 +1593,9 @@ public Action Timer_KickHighPingPlayers(Handle timer)
             continue;
         }
 
+        char candidateSteamId[32];
+        GetClientSteam2Id(client, candidateSteamId, sizeof(candidateSteamId));
+        RbsBlockDebug("Timer_KickHighPingPlayers: KICK client=%d name=\"%N\" steamid=%s owner=%s owner_client=%d threshold=%d owner_is_candidate=%d.", client, client, candidateSteamId, lowestPingRule.ownerSteamId, ruleOwnerClient, pingRuleValue, StrEqual(candidateSteamId, lowestPingRule.ownerSteamId, false));
         RbsBlockLogClient(
             client,
             "PING_BLOCK",
@@ -1557,6 +1611,7 @@ public Action Timer_KickHighPingPlayers(Handle timer)
     }
 
     delete highPingPlayers;
+    RbsBlockDebug("Timer_KickHighPingPlayers: global ping-kick pass complete.");
     return Plugin_Continue;
 }
 
@@ -1630,6 +1685,11 @@ RbsRule GetLowestPlayersPingRule()
         results.FetchString(0, rule.ownerSteamId, sizeof(rule.ownerSteamId));
         results.FetchString(1, rule.blockType, sizeof(rule.blockType));
         results.FetchString(2, rule.blockValue, sizeof(rule.blockValue));
+        RbsBlockDebug("GetLowestPlayersPingRule: selected owner=%s threshold=%s from %d connected SteamID(s).", rule.ownerSteamId, rule.blockValue, steamIdCount);
+    }
+    else
+    {
+        RbsBlockDebug("GetLowestPlayersPingRule: no ping rule among %d connected SteamID(s).", steamIdCount);
     }
 
     delete results;
@@ -1643,9 +1703,11 @@ ArrayList GetPlayersHighPing(int pingRule)
 
     if (pingRule <= 0)
     {
+        RbsBlockDebug("GetPlayersHighPing: invalid/non-positive threshold=%d; returning no candidates.", pingRule);
         return highPingPlayers;
     }
 
+    RbsBlockDebug("GetPlayersHighPing: checking %d samples per player against strict threshold > %d.", PING_SAMPLE_COUNT, pingRule);
     for (int client = 1; client <= MaxClients; client++)
     {
         if (!IsValidReplyClient(client) || !IsClientAuthorized(client))
@@ -1654,19 +1716,40 @@ ArrayList GetPlayersHighPing(int pingRule)
         }
 
         bool allSamplesHigh = true;
+        int failedPosition = -1;
+        char sampleSummary[256];
+        sampleSummary[0] = '\0';
         for (int position = 0; position < PING_SAMPLE_COUNT; position++)
         {
+            char sampleEntry[40];
+            FormatEx(
+                sampleEntry,
+                sizeof(sampleEntry),
+                "%s%d:%s%d",
+                position == 0 ? "" : ",",
+                position,
+                g_bPlayerPingSampleValid[client][position] ? "" : "invalid/",
+                g_iPlayerPingSamples[client][position]
+            );
+            StrCat(sampleSummary, sizeof(sampleSummary), sampleEntry);
+
             if (!g_bPlayerPingSampleValid[client][position]
                 || g_iPlayerPingSamples[client][position] <= pingRule)
             {
                 allSamplesHigh = false;
+                failedPosition = position;
                 break;
             }
         }
 
         if (allSamplesHigh)
         {
+            RbsBlockDebug("GetPlayersHighPing: candidate client=%d name=\"%N\" samples=[%s] threshold=%d; every sample is higher.", client, client, sampleSummary, pingRule);
             highPingPlayers.Push(client);
+        }
+        else
+        {
+            RbsBlockDebug("GetPlayersHighPing: not candidate client=%d name=\"%N\" samples_checked=[%s] threshold=%d first_failed_slot=%d.", client, client, sampleSummary, pingRule, failedPosition);
         }
     }
 
@@ -1689,6 +1772,7 @@ void CollectPlayerPings()
         int ping = RBSPData_GetPing(client);
         g_iPlayerPingSamples[client][g_iPingSamplePosition] = ping;
         g_bPlayerPingSampleValid[client][g_iPingSamplePosition] = ping != RBS_PDATA_PING_UNAVAILABLE;
+        RbsBlockDebug("CollectPlayerPings: client=%d name=\"%N\" sample_slot=%d ping=%d valid=%d.", client, client, g_iPingSamplePosition, ping, g_bPlayerPingSampleValid[client][g_iPingSamplePosition]);
     }
 
     if (foundPlayer)
@@ -1755,14 +1839,18 @@ RbsRule RuleCheck(const char[] rulerSteamId, int defendantClient)
 
     if (!IsDatabaseUsableSilently())
     {
+        RbsBlockDebug("RuleCheck: skipped ruler=%s defendant_client=%d because database is not ready.", rulerSteamId, defendantClient);
         return noRule;
     }
 
     char defendantSteamId[32];
     if (!GetClientSteam2Id(defendantClient, defendantSteamId, sizeof(defendantSteamId)))
     {
+        RbsBlockDebug("RuleCheck: skipped ruler=%s defendant_client=%d because defendant Steam2 ID is unavailable.", rulerSteamId, defendantClient);
         return noRule;
     }
+
+    RbsBlockDebug("RuleCheck: BEGIN ruler=%s defendant_client=%d name=\"%N\" steamid=%s.", rulerSteamId, defendantClient, defendantClient, defendantSteamId);
 
     RbsRule exceptionRule;
     exceptionRule = RuleCheckException(rulerSteamId, defendantSteamId);
@@ -1775,39 +1863,56 @@ RbsRule RuleCheck(const char[] rulerSteamId, int defendantClient)
             defendantSteamId,
             exceptionRule.blockValue
         );
+        RbsBlockDebug("RuleCheck: ALLOWLIST OVERRIDE ruler=%s defendant=%s; skipping all block rules.", rulerSteamId, defendantSteamId);
         return noRule;
     }
+    RbsBlockDebug("RuleCheck: no exception override ruler=%s defendant=%s.", rulerSteamId, defendantSteamId);
 
     RbsRule steamIdRule;
     steamIdRule = RuleCheckSteamId(rulerSteamId, defendantSteamId);
     if (steamIdRule.blockType[0] != '\0')
     {
+        RbsBlockDebug("RuleCheck: MATCH type=steamid owner=%s defendant=%s value=%s.", rulerSteamId, defendantSteamId, steamIdRule.blockValue);
         return steamIdRule;
     }
+    RbsBlockDebug("RuleCheck: no steamid match ruler=%s defendant=%s.", rulerSteamId, defendantSteamId);
 
     RbsRule langRule;
     langRule = RuleCheckLang(rulerSteamId, defendantSteamId, defendantClient);
     if (langRule.blockType[0] != '\0')
     {
+        RbsBlockDebug("RuleCheck: MATCH type=lang owner=%s defendant=%s value=%s.", rulerSteamId, defendantSteamId, langRule.blockValue);
         return langRule;
     }
+    RbsBlockDebug("RuleCheck: no lang match ruler=%s defendant=%s.", rulerSteamId, defendantSteamId);
 
     RbsRule pointsRule;
     pointsRule = RuleCheckPoints(rulerSteamId, defendantSteamId, defendantClient);
     if (pointsRule.blockType[0] != '\0')
     {
+        RbsBlockDebug("RuleCheck: MATCH type=points owner=%s defendant=%s value=%s.", rulerSteamId, defendantSteamId, pointsRule.blockValue);
         return pointsRule;
     }
+    RbsBlockDebug("RuleCheck: no points match ruler=%s defendant=%s.", rulerSteamId, defendantSteamId);
 
     RbsRule rankRule;
     rankRule = RuleCheckRank(rulerSteamId, defendantSteamId, defendantClient);
     if (rankRule.blockType[0] != '\0')
     {
+        RbsBlockDebug("RuleCheck: MATCH type=rank owner=%s defendant=%s value=%s.", rulerSteamId, defendantSteamId, rankRule.blockValue);
         return rankRule;
     }
+    RbsBlockDebug("RuleCheck: no rank match ruler=%s defendant=%s.", rulerSteamId, defendantSteamId);
 
     RbsRule nonmemberRule;
     nonmemberRule = RuleCheckNonmember(rulerSteamId, defendantSteamId, defendantClient);
+    if (nonmemberRule.blockType[0] != '\0')
+    {
+        RbsBlockDebug("RuleCheck: MATCH type=nonmember owner=%s defendant=%s value=%s.", rulerSteamId, defendantSteamId, nonmemberRule.blockValue);
+        return nonmemberRule;
+    }
+
+    RbsBlockDebug("RuleCheck: NO MATCH ruler=%s defendant=%s after all rule types.", rulerSteamId, defendantSteamId);
     return nonmemberRule;
 }
 
@@ -1857,6 +1962,11 @@ RbsRule RuleCheckException(
         results.FetchString(0, rule.ownerSteamId, sizeof(rule.ownerSteamId));
         results.FetchString(1, rule.blockType, sizeof(rule.blockType));
         results.FetchString(2, rule.blockValue, sizeof(rule.blockValue));
+        RbsBlockDebug("RuleCheckException: FOUND owner=%s defendant=%s.", rulerSteamId, defendantSteamId);
+    }
+    else
+    {
+        RbsBlockDebug("RuleCheckException: no exception owner=%s defendant=%s.", rulerSteamId, defendantSteamId);
     }
 
     delete results;
@@ -1910,6 +2020,11 @@ RbsRule RuleCheckSteamId(
         results.FetchString(0, rule.ownerSteamId, sizeof(rule.ownerSteamId));
         results.FetchString(1, rule.blockType, sizeof(rule.blockType));
         results.FetchString(2, rule.blockValue, sizeof(rule.blockValue));
+        RbsBlockDebug("RuleCheckSteamId: FOUND owner=%s defendant=%s value=%s.", rulerSteamId, defendantSteamId, rule.blockValue);
+    }
+    else
+    {
+        RbsBlockDebug("RuleCheckSteamId: no exact SteamID rule owner=%s defendant=%s.", rulerSteamId, defendantSteamId);
     }
 
     delete results;
@@ -1934,9 +2049,11 @@ RbsRule RuleCheckLang(
     GetLanguageInfo(languageId, languageCode, sizeof(languageCode));
     if (languageCode[0] == '\0')
     {
+        RbsBlockDebug("RuleCheckLang: defendant=%s has empty language code.", defendantSteamId);
         return rule;
     }
 
+    RbsBlockDebug("RuleCheckLang: ruler=%s defendant=%s current_language=%s.", rulerSteamId, defendantSteamId, languageCode);
     char escapedRuler[65];
     char escapedLanguage[33];
     g_hDatabase.Escape(rulerSteamId, escapedRuler, sizeof(escapedRuler));
@@ -1978,6 +2095,11 @@ RbsRule RuleCheckLang(
         results.FetchString(0, rule.ownerSteamId, sizeof(rule.ownerSteamId));
         results.FetchString(1, rule.blockType, sizeof(rule.blockType));
         results.FetchString(2, rule.blockValue, sizeof(rule.blockValue));
+        RbsBlockDebug("RuleCheckLang: MATCH owner=%s defendant=%s current_language=%s configured_value=%s.", rulerSteamId, defendantSteamId, languageCode, rule.blockValue);
+    }
+    else
+    {
+        RbsBlockDebug("RuleCheckLang: no language match owner=%s defendant=%s current_language=%s.", rulerSteamId, defendantSteamId, languageCode);
     }
 
     delete results;
@@ -2036,8 +2158,11 @@ RbsRule RuleCheckPoints(
     SQL_UnlockDatabase(g_hDatabase);
 
     int defendantPoints = RBSPData_GetPoints(defendantClient);
+    int pointsThreshold = StringToInt(blockValue);
+    bool matched = defendantPoints < pointsThreshold;
+    RbsBlockDebug("RuleCheckPoints: ruler=%s defendant=%s points=%d threshold=%d matched=%d (points < threshold).", rulerSteamId, defendantSteamId, defendantPoints, pointsThreshold, matched);
 
-    if (defendantPoints < StringToInt(blockValue))
+    if (matched)
     {
         strcopy(rule.ownerSteamId, sizeof(rule.ownerSteamId), rulerSteamId);
         strcopy(rule.blockType, sizeof(rule.blockType), "points");
@@ -2098,8 +2223,11 @@ RbsRule RuleCheckRank(
     SQL_UnlockDatabase(g_hDatabase);
 
     int defendantRank = RBSPData_GetRank(defendantClient);
+    int rankThreshold = StringToInt(blockValue);
+    bool matched = defendantRank > rankThreshold;
+    RbsBlockDebug("RuleCheckRank: ruler=%s defendant=%s rank=%d threshold=%d matched=%d (rank > threshold).", rulerSteamId, defendantSteamId, defendantRank, rankThreshold, matched);
 
-    if (defendantRank > StringToInt(blockValue))
+    if (matched)
     {
         strcopy(rule.ownerSteamId, sizeof(rule.ownerSteamId), rulerSteamId);
         strcopy(rule.blockType, sizeof(rule.blockType), "rank");
@@ -2154,10 +2282,13 @@ RbsRule RuleCheckNonmember(
 
     if (!hasRule)
     {
+        RbsBlockDebug("RuleCheckNonmember: ruler=%s has no nonmember rule; defendant=%s allowed by this type.", rulerSteamId, defendantSteamId);
         return rule;
     }
 
-    if (!RBSPData_IsMember(defendantClient))
+    bool defendantIsMember = RBSPData_IsMember(defendantClient);
+    RbsBlockDebug("RuleCheckNonmember: ruler=%s defendant=%s membership=%d matched=%d.", rulerSteamId, defendantSteamId, defendantIsMember, !defendantIsMember);
+    if (!defendantIsMember)
     {
         strcopy(rule.ownerSteamId, sizeof(rule.ownerSteamId), rulerSteamId);
         strcopy(rule.blockType, sizeof(rule.blockType), "nonmember");
@@ -2219,19 +2350,23 @@ RbsRule RulerPingCheck(int client)
     delete results;
     SQL_UnlockDatabase(g_hDatabase);
 
+    RbsBlockDebug("RulerPingCheck: ruler client=%d steamid=%s ping_threshold=%s.", client, rulerSteamId, blockValue);
     ArrayList highPingPlayers = GetPlayersHighPing(StringToInt(blockValue));
+    RbsBlockDebug("RulerPingCheck: %d player(s) passed ping samples before self/exception filtering.", highPingPlayers.Length);
 
     for (int index = 0; index < highPingPlayers.Length; index++)
     {
         int player = highPingPlayers.Get(index);
         if (player == client || !IsValidReplyClient(player))
         {
+            RbsBlockDebug("RulerPingCheck: ignoring candidate client=%d because it is the ruler or no longer a valid human.", player);
             continue;
         }
 
         char defendantSteamId[32];
         if (!GetClientSteam2Id(player, defendantSteamId, sizeof(defendantSteamId)))
         {
+            RbsBlockDebug("RulerPingCheck: ignoring candidate client=%d because Steam2 ID is unavailable.", player);
             continue;
         }
 
@@ -2239,9 +2374,11 @@ RbsRule RulerPingCheck(int client)
         exceptionRule = RuleCheckException(rulerSteamId, defendantSteamId);
         if (exceptionRule.blockType[0] != '\0')
         {
+            RbsBlockDebug("RulerPingCheck: EXCEPTION skips high-ping candidate=%s for ruler=%s.", defendantSteamId, rulerSteamId);
             continue;
         }
 
+        RbsBlockDebug("RulerPingCheck: MATCH candidate=%s for ruler=%s threshold=%s.", defendantSteamId, rulerSteamId, blockValue);
         strcopy(rule.ownerSteamId, sizeof(rule.ownerSteamId), rulerSteamId);
         strcopy(rule.blockType, sizeof(rule.blockType), "ping");
         strcopy(rule.blockValue, sizeof(rule.blockValue), blockValue);
@@ -2261,15 +2398,18 @@ RbsRule FindCurrentPlayerRuleMatch(int client)
 
     if (!IsValidReplyClient(client) || !IsDatabaseUsableSilently())
     {
+        RbsBlockDebug("FindCurrentPlayerRuleMatch: skipped client=%d valid_human=%d database_usable=%d.", client, IsValidReplyClient(client), IsDatabaseUsableSilently());
         return noRule;
     }
 
     char rulerSteamId[32];
     if (!GetClientSteam2Id(client, rulerSteamId, sizeof(rulerSteamId)))
     {
+        RbsBlockDebug("FindCurrentPlayerRuleMatch: client=%d has no Steam2 ID; no match.", client);
         return noRule;
     }
 
+    RbsBlockDebug("FindCurrentPlayerRuleMatch: checking connected players for ruler client=%d steamid=%s.", client, rulerSteamId);
     for (int player = 1; player <= MaxClients; player++)
     {
         if (player == client)
@@ -2280,25 +2420,38 @@ RbsRule FindCurrentPlayerRuleMatch(int client)
         char defendantSteamId[32];
         if (!GetClientSteam2Id(player, defendantSteamId, sizeof(defendantSteamId)))
         {
+            RbsBlockDebug("FindCurrentPlayerRuleMatch: skipping player client=%d; Steam2 ID unavailable.", player);
             continue;
         }
 
+        RbsBlockDebug("FindCurrentPlayerRuleMatch: testing ruler=%s against player=%d name=\"%N\" steamid=%s.", rulerSteamId, player, player, defendantSteamId);
         RbsRule matchedRule;
         matchedRule = RuleCheck(rulerSteamId, player);
         if (matchedRule.blockType[0] != '\0')
         {
             matchedRule.matchedPlayer = player;
+            RbsBlockDebug("FindCurrentPlayerRuleMatch: MATCH ruler=%s player=%d steamid=%s type=%s value=%s.", rulerSteamId, player, defendantSteamId, matchedRule.blockType, matchedRule.blockValue);
             return matchedRule;
         }
     }
 
+    RbsBlockDebug("FindCurrentPlayerRuleMatch: no non-ping rule matched ruler=%s; checking ping rule.", rulerSteamId);
     RbsRule pingRule;
     pingRule = RulerPingCheck(client);
+    if (pingRule.blockType[0] != '\0')
+    {
+        RbsBlockDebug("FindCurrentPlayerRuleMatch: PING MATCH ruler=%s player=%d value=%s.", rulerSteamId, pingRule.matchedPlayer, pingRule.blockValue);
+    }
+    else
+    {
+        RbsBlockDebug("FindCurrentPlayerRuleMatch: no ping match for ruler=%s.", rulerSteamId);
+    }
     return pingRule;
 }
 
 void RefreshCreatorCountdown(int client, bool restartOnMatch)
 {
+    RbsBlockDebug("RefreshCreatorCountdown: client=%d restart_on_match=%d.", client, restartOnMatch);
     if (!IsValidReplyClient(client))
     {
         return;
@@ -2309,6 +2462,7 @@ void RefreshCreatorCountdown(int client, bool restartOnMatch)
 
     if (matchedRule.blockType[0] == '\0')
     {
+        RbsBlockDebug("RefreshCreatorCountdown: no matching rule for client=%d; countdown_active=%d.", client, g_hRuleCountdownTimer[client] != null);
         bool hadCountdown = g_hRuleCountdownTimer[client] != null;
         StopRuleCountdown(client);
 
@@ -2321,8 +2475,10 @@ void RefreshCreatorCountdown(int client, bool restartOnMatch)
         return;
     }
 
+    RbsBlockDebug("RefreshCreatorCountdown: MATCH client=%d matched_player=%d type=%s value=\"%s\" owner=%s.", client, matchedRule.matchedPlayer, matchedRule.blockType, matchedRule.blockValue, matchedRule.ownerSteamId);
     if (restartOnMatch || g_hRuleCountdownTimer[client] == null)
     {
+        RbsBlockDebug("RefreshCreatorCountdown: starting countdown; restart=%d timer_exists=%d.", restartOnMatch, g_hRuleCountdownTimer[client] != null);
         StartRuleCountdown(client);
     }
 
@@ -2359,6 +2515,7 @@ void RefreshCreatorCountdown(int client, bool restartOnMatch)
 
 void StartRuleCountdown(int client)
 {
+    RbsBlockDebug("StartRuleCountdown: requested for client=%d.", client);
     if (!IsValidReplyClient(client))
     {
         return;
@@ -2376,6 +2533,7 @@ void StartRuleCountdown(int client)
     );
 
     RbsBlockLogClient(client, "RULE_COUNTDOWN", "Started/restarted %d-second rule countdown.", RULE_COUNTDOWN_SECONDS);
+    RbsBlockDebug("StartRuleCountdown: timer created client=%d userid=%d seconds=%d handle_valid=%d.", client, GetClientUserId(client), RULE_COUNTDOWN_SECONDS, g_hRuleCountdownTimer[client] != null);
 }
 
 public Action Timer_RuleCountdown(Handle timer, any data)
@@ -2386,9 +2544,11 @@ public Action Timer_RuleCountdown(Handle timer, any data)
         || client > MaxClients
         || g_hRuleCountdownTimer[client] != timer)
     {
+        RbsBlockDebug("Timer_RuleCountdown: stopping stale/invalid timer userid=%d resolved_client=%d.", data, client);
         return Plugin_Stop;
     }
 
+    RbsBlockDebug("Timer_RuleCountdown: client=%d seconds_before_tick=%d.", client, g_iRuleCountdownSeconds[client]);
     g_iRuleCountdownSeconds[client]--;
     if (g_iRuleCountdownSeconds[client] > 0)
     {
@@ -2399,6 +2559,7 @@ public Action Timer_RuleCountdown(Handle timer, any data)
     g_hRuleCountdownTimer[client] = null;
     g_iRuleCountdownSeconds[client] = 0;
     RbsBlockLogClient(client, "RULE_COUNTDOWN", "Countdown expired; applying the creator's current rules against connected players.");
+    RbsBlockDebug("Timer_RuleCountdown: countdown expired for client=%d; rechecking before kick.", client);
     ApplyCreatorRulesAgainstCurrentPlayers(client);
     return Plugin_Stop;
 }
@@ -2421,8 +2582,10 @@ void StopRuleCountdown(int client)
 
 void ApplyCreatorRulesAgainstCurrentPlayers(int client)
 {
+    RbsBlockDebug("ApplyCreatorRulesAgainstCurrentPlayers: client=%d.", client);
     if (!IsValidReplyClient(client) || !IsDatabaseUsableSilently())
     {
+        RbsBlockDebug("ApplyCreatorRulesAgainstCurrentPlayers: skipped; valid_human=%d database_usable=%d.", IsValidReplyClient(client), IsDatabaseUsableSilently());
         return;
     }
 
@@ -2430,6 +2593,7 @@ void ApplyCreatorRulesAgainstCurrentPlayers(int client)
     matchedRule = FindCurrentPlayerRuleMatch(client);
     if (matchedRule.blockType[0] == '\0')
     {
+        RbsBlockDebug("ApplyCreatorRulesAgainstCurrentPlayers: no match at expiry; creator client=%d will not be kicked.", client);
         RbsBlockLogClient(client, "RULE_APPLY", "No current player matched when the countdown expired.");
         return;
     }
@@ -2437,6 +2601,7 @@ void ApplyCreatorRulesAgainstCurrentPlayers(int client)
     char defendantSteamId[32];
     GetClientSteam2Id(matchedRule.matchedPlayer, defendantSteamId, sizeof(defendantSteamId));
 
+    RbsBlockDebug("ApplyCreatorRulesAgainstCurrentPlayers: CONFIRMED match; kicking creator=%d because player=%d steamid=%s matched owner=%s rule=%s %s.", client, matchedRule.matchedPlayer, defendantSteamId, matchedRule.ownerSteamId, matchedRule.blockType, matchedRule.blockValue);
     RbsBlockLogClient(
         client,
         "RULE_APPLY",
@@ -2459,23 +2624,45 @@ void ApplyCreatorRulesAgainstCurrentPlayers(int client)
 
 void StartConnectionRuleCheck(int client)
 {
-    if (client <= 0
-        || client > MaxClients
-        || !IsClientInGame(client)
-        || IsFakeClient(client)
-        || !IsClientAuthorized(client)
-        || g_bConnectionRuleCheckStarted[client]
-        || !IsDatabaseUsableSilently())
+    if (client <= 0 || client > MaxClients)
     {
+        RbsBlockDebug("StartConnectionRuleCheck: skipped invalid client index=%d.", client);
+        return;
+    }
+    if (!IsClientInGame(client))
+    {
+        RbsBlockDebug("StartConnectionRuleCheck: skipped client=%d because not in game.", client);
+        return;
+    }
+    if (IsFakeClient(client))
+    {
+        RbsBlockDebug("StartConnectionRuleCheck: skipped fake client=%d.", client);
+        return;
+    }
+    if (!IsClientAuthorized(client))
+    {
+        RbsBlockDebug("StartConnectionRuleCheck: skipped client=%d because not authorized.", client);
+        return;
+    }
+    if (g_bConnectionRuleCheckStarted[client])
+    {
+        RbsBlockDebug("StartConnectionRuleCheck: skipped client=%d because check already started.", client);
+        return;
+    }
+    if (!IsDatabaseUsableSilently())
+    {
+        RbsBlockDebug("StartConnectionRuleCheck: skipped client=%d because database/table is not ready.", client);
         return;
     }
 
     char connectingSteamId[32];
     if (!GetClientSteam2Id(client, connectingSteamId, sizeof(connectingSteamId)))
     {
+        RbsBlockDebug("StartConnectionRuleCheck: skipped client=%d because Steam2 ID lookup failed.", client);
         return;
     }
 
+    RbsBlockDebug("StartConnectionRuleCheck: BEGIN client=%d name=\"%N\" steamid=%s current_players=%d ghost_owners=%d.", client, client, connectingSteamId, GetClientCount(), g_aGhostRuleOwnerSteamIds != null ? g_aGhostRuleOwnerSteamIds.Length : 0);
     DeleteGhostRuleOwner(connectingSteamId, "owner reconnected");
     g_bConnectionRuleCheckStarted[client] = true;
 
@@ -2483,6 +2670,7 @@ void StartConnectionRuleCheck(int client)
     ownMatchedRule = FindCurrentPlayerRuleMatch(client);
     if (ownMatchedRule.blockType[0] != '\0')
     {
+        RbsBlockDebug("StartConnectionRuleCheck: BLOCK joiner=%s by THEIR OWN rule type=%s value=%s matched_player=%d owner=%s.", connectingSteamId, ownMatchedRule.blockType, ownMatchedRule.blockValue, ownMatchedRule.matchedPlayer, ownMatchedRule.ownerSteamId);
         char matchedPlayerSteamId[32];
         GetClientSteam2Id(ownMatchedRule.matchedPlayer, matchedPlayerSteamId, sizeof(matchedPlayerSteamId));
 
@@ -2512,6 +2700,7 @@ void StartConnectionRuleCheck(int client)
         return;
     }
 
+    RbsBlockDebug("StartConnectionRuleCheck: joiner's own rules matched nobody; checking existing rule owners.");
     int rulerCount = 0;
     for (int player = 1; player <= MaxClients; player++)
     {
@@ -2523,17 +2712,22 @@ void StartConnectionRuleCheck(int client)
         char rulerSteamId[32];
         if (!GetClientSteam2Id(player, rulerSteamId, sizeof(rulerSteamId)))
         {
+            RbsBlockDebug("StartConnectionRuleCheck: skipping possible ruler client=%d; Steam2 ID unavailable.", player);
             continue;
         }
 
         rulerCount++;
+        RbsBlockDebug("StartConnectionRuleCheck: checking existing ruler client=%d name=\"%N\" steamid=%s against joiner=%s.", player, player, rulerSteamId, connectingSteamId);
 
         RbsRule matchedRule;
         matchedRule = RuleCheck(rulerSteamId, client);
         if (matchedRule.blockType[0] == '\0')
         {
+            RbsBlockDebug("StartConnectionRuleCheck: existing ruler=%s did not match joiner=%s.", rulerSteamId, connectingSteamId);
             continue;
         }
+
+        RbsBlockDebug("StartConnectionRuleCheck: BLOCK joiner=%s by existing ruler=%s type=%s value=%s.", connectingSteamId, rulerSteamId, matchedRule.blockType, matchedRule.blockValue);
 
         RbsBlockLogClient(
             client,
@@ -2573,13 +2767,17 @@ void StartConnectionRuleCheck(int client)
             g_aGhostRuleOwnerSteamIds.GetString(index, ghostSteamId, sizeof(ghostSteamId));
             g_aGhostRuleOwnerNames.GetString(index, ghostName, sizeof(ghostName));
             ghostRulerCount++;
+            RbsBlockDebug("StartConnectionRuleCheck: checking ghost ruler name=\"%s\" steamid=%s against joiner=%s.", ghostName, ghostSteamId, connectingSteamId);
 
             RbsRule matchedRule;
             matchedRule = RuleCheck(ghostSteamId, client);
             if (matchedRule.blockType[0] == '\0')
             {
+                RbsBlockDebug("StartConnectionRuleCheck: ghost ruler=%s did not match joiner=%s.", ghostSteamId, connectingSteamId);
                 continue;
             }
+
+            RbsBlockDebug("StartConnectionRuleCheck: BLOCK joiner=%s by GHOST ruler=%s name=\"%s\" type=%s value=%s.", connectingSteamId, ghostSteamId, ghostName, matchedRule.blockType, matchedRule.blockValue);
 
             RbsBlockLogClient(
                 client,
@@ -2610,6 +2808,7 @@ void StartConnectionRuleCheck(int client)
         }
     }
 
+    RbsBlockDebug("StartConnectionRuleCheck: ALLOW joiner client=%d steamid=%s; no own, connected-owner, or ghost-owner rule matched. checked_connected_owners=%d checked_ghost_owners=%d.", client, connectingSteamId, rulerCount, ghostRulerCount);
     RbsBlockLogClient(
         client,
         "CONNECT_CHECK",
@@ -3316,6 +3515,18 @@ void SanitizeLogText(char[] text, int maxlen)
 {
     ReplaceString(text, maxlen, "\r", " ");
     ReplaceString(text, maxlen, "\n", " ");
+}
+
+void RbsBlockDebug(const char[] format, any ...)
+{
+    if (!g_debug)
+    {
+        return;
+    }
+
+    char message[MAX_LOG_MESSAGE];
+    VFormat(message, sizeof(message), format, 2);
+    PrintToServer("[RBS BLOCK DEBUG] %s", message);
 }
 
 void RbsBlockLog(const char[] category, const char[] format, any ...)

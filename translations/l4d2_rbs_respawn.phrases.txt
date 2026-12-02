@@ -1,0 +1,35 @@
+"Phrases"
+{
+    "RESPAWN_HintCountdown"
+    {
+        "#format"     "{1:d}"
+        "en"          "Respawning in {1} seconds..."
+        "pt"          "Renascendo em {1} segundos..."
+        "pt_p"        "A renascer em {1} segundos..."
+        "es"          "Reapareciendo en {1} segundos..."
+        "las"         "Reapareciendo en {1} segundos..."
+        "ru"          "До возрождения: {1} сек..."
+        "chi"         "将在 {1} 秒后重生..."
+        "zho"         "將在 {1} 秒後重生..."
+        "de"          "Respawn in {1} Sekunden..."
+        "fr"          "Réapparition dans {1} secondes..."
+        "jp"          "あと{1}秒で復活します..."
+        "ko"          "{1}초 후 부활합니다..."
+    }
+
+    "RESPAWN_HintCountdownOne"
+    {
+        "en"          "Respawning in 1 second..."
+        "pt"          "Renascendo em 1 segundo..."
+        "pt_p"        "A renascer em 1 segundo..."
+        "es"          "Reapareciendo en 1 segundo..."
+        "las"         "Reapareciendo en 1 segundo..."
+        "ru"          "До возрождения: 1 сек..."
+        "chi"         "将在 1 秒后重生..."
+        "zho"         "將在 1 秒後重生..."
+        "de"          "Respawn in 1 Sekunde..."
+        "fr"          "Réapparition dans 1 seconde..."
+        "jp"          "あと1秒で復活します..."
+        "ko"          "1초 후 부활합니다..."
+    }
+}

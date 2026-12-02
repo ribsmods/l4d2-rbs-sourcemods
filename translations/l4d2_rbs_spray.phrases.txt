@@ -1,0 +1,117 @@
+// RBS Spray v1.2.29 - native SourceMod translations.
+// English is the canonical source. Keep message style aligned with RBS Vocalize.
+"Phrases"
+{
+    "Spray_Disabled"
+    {
+        "en"    "Sprays are disabled."
+        "pt"    "Os sprays estão desativados."
+        "pt_p"    "Os sprays estão desativados."
+        "es"    "Los sprays están desactivados."
+        "las"    "Los sprays están desactivados."
+        "ru"    "Спреи отключены."
+        "chi"    "喷漆功能已关闭。"
+        "zho"    "噴漆功能已關閉。"
+        "de"    "Sprays sind deaktiviert."
+        "fr"    "Les sprays sont désactivés."
+        "jp"    "スプレー機能は無効です。"
+        "ko"    "스프레이가 비활성화되었습니다。"
+    }
+
+    "Spray_Disabled_ChatHelp"
+    {
+        "en"    "Type {yellow}!menu{default} and enable Sprays in the TAB menu."
+        "pt"    "Digite {yellow}!menu{default} e ative os sprays no menu TAB."
+        "pt_p"    "Escreve {yellow}!menu{default} e ativa os sprays no menu TAB."
+        "es"    "Escribe {yellow}!menu{default} y activa los sprays en el menú TAB."
+        "las"    "Escribe {yellow}!menu{default} y activa los sprays en el menú TAB."
+        "ru"    "Введите {yellow}!menu{default} и включите спреи в меню TAB."
+        "chi"    "输入 {yellow}!menu{default}，然后在 TAB 菜单中启用喷漆。"
+        "zho"    "輸入 {yellow}!menu{default}，然後在 TAB 選單中啟用噴漆。"
+        "de"    "Gib {yellow}!menu{default} ein und aktiviere Sprays im TAB-Menü."
+        "fr"    "Tapez {yellow}!menu{default} et activez les sprays dans le menu TAB."
+        "jp"    "{yellow}!menu{default} を入力し、TABメニューでスプレーを有効にしてください。"
+        "ko"    "{yellow}!menu{default}를 입력하고 TAB 메뉴에서 스프레이를 켜세요."
+    }
+
+    "Spray_Disabled_Hint"
+    {
+        "en"    "Sprays are disabled.\nType !menu and enable them in the TAB menu."
+        "pt"    "Os sprays estão desativados.\nDigite !menu e ative-os no menu TAB."
+        "pt_p"    "Os sprays estão desativados.\nEscreve !menu e ativa-os no menu TAB."
+        "es"    "Los sprays están desactivados.\nEscribe !menu y actívalos en el menú TAB."
+        "las"    "Los sprays están desactivados.\nEscribe !menu y actívalos en el menú TAB."
+        "ru"    "Спреи отключены.\nВведите !menu и включите их в меню TAB."
+        "chi"    "喷漆功能已关闭。\n输入 !menu，然后在 TAB 菜单中启用。"
+        "zho"    "噴漆功能已關閉。\n輸入 !menu，然後在 TAB 選單中啟用。"
+        "de"    "Sprays sind deaktiviert.\nGib !menu ein und aktiviere sie im TAB-Menü."
+        "fr"    "Les sprays sont désactivés.\nTapez !menu et activez-les dans le menu TAB."
+        "jp"    "スプレー機能は無効です。\n!menuを入力してTABメニューで有効にしてください。"
+        "ko"    "스프레이가 꺼져 있습니다.\n!menu를 입력하고 TAB 메뉴에서 켜세요."
+    }
+
+	"Spray_MemberRequired"
+	{
+		"en"	"To unlock Sprays, join the Steam Group!\nPress H and click 'Join Steam Group' at the bottom right."
+		"pt"	"Para desbloquear sprays, entre no Grupo Steam!\nPressione H e clique em 'Entrar no Grupo Steam' embaixo à direita."
+		"pt_p"	"Para desbloqueares sprays, junta-te ao Grupo Steam!\nCarrega em H e clica em 'Entrar no Grupo Steam' em baixo à direita."
+		"es"	"Para desbloquear los sprays, únete al grupo de Steam.\nPulsa H y haz clic en 'Unirse al grupo de Steam' abajo a la derecha."
+		"las"	"Para desbloquear los sprays, únete al grupo de Steam.\nPulsa H y haz clic en 'Unirse al grupo de Steam' abajo a la derecha."
+		"ru"	"Чтобы разблокировать спреи, вступите в группу Steam!\nНажмите H и выберите «Вступить в группу Steam» внизу справа."
+		"chi"	"要解锁喷漆，请加入 Steam 群组！\n按 H，然后点击右下角的“加入 Steam 群组”。"
+		"zho"	"要解鎖噴漆，請加入 Steam 群組！\n按 H，然後點擊右下角的「加入 Steam 群組」。"
+		"de"	"Um Sprays freizuschalten, tritt der Steam-Gruppe bei!\nDrücke H und klicke unten rechts auf „Steam-Gruppe beitreten“."
+		"fr"	"Pour débloquer les sprays, rejoins le groupe Steam !\nAppuie sur H et clique sur « Rejoindre le groupe Steam » en bas à droite."
+		"jp"	"スプレーをアンロックするには、Steamグループに参加してください！\nHを押して、右下の「Steamグループに参加」をクリック。"
+		"ko"	"스프레이를 잠금 해제하려면 Steam 그룹에 가입하세요!\nH를 누르고 오른쪽 아래 'Steam 그룹 가입'을 클릭하세요."
+	}
+
+    "Spray_MemberRequiredChat"
+    {
+        "en"    "Only Steam Group members can use sprays."
+        "pt"    "Apenas membros do Grupo Steam podem usar sprays."
+        "pt_p"    "Só os membros do Grupo Steam podem usar sprays."
+        "es"    "Solo los miembros del grupo de Steam pueden usar sprays."
+        "las"    "Solo los miembros del grupo de Steam pueden usar sprays."
+        "ru"    "Использовать спреи могут только участники группы Steam."
+        "chi"    "只有 Steam 群组成员才能使用喷漆功能。"
+        "zho"    "只有 Steam 群組成員才能使用噴漆功能。"
+        "de"    "Nur Mitglieder der Steam-Gruppe können Sprays verwenden."
+        "fr"    "Seuls les membres du groupe Steam peuvent utiliser les sprays."
+        "jp"    "スプレー機能を使えるのはSteamグループのメンバーのみです。"
+        "ko"    "Steam 그룹 회원만 스프레이 기능을 사용할 수 있습니다."
+    }
+
+    "Spray_JoinGroupInstructions"
+    {
+        "en"    "Press H, then click 'Join the Steam Group' at the bottom right."
+        "pt"    "Pressione H e clique em 'Entre no Grupo Steam' embaixo à direita."
+        "pt_p"    "Carrega em H e clica em 'Entrar no Grupo Steam' em baixo à direita."
+        "es"    "Pulsa H y haz clic en 'Unirse al grupo de Steam' abajo a la derecha."
+        "las"    "Pulsa H y haz clic en 'Unirse al grupo de Steam' abajo a la derecha."
+        "ru"    "Нажмите H, затем «Вступить в группу Steam» внизу справа."
+        "chi"    "按 H，然后点击右下角的“加入 Steam 群组”。"
+        "zho"    "按 H，然後點擊右下角的「加入 Steam 群組」。"
+        "de"    "Drücke H und klicke unten rechts auf „Steam-Gruppe beitreten“."
+        "fr"    "Appuie sur H; clique « Rejoindre le groupe Steam » en bas à droite."
+        "jp"    "Hを押して、右下の「Steamグループに参加」をクリック。"
+        "ko"    "H를 누른 뒤 오른쪽 아래 'Steam 그룹 가입'을 클릭하세요。"
+    }
+
+    "Spray_GroupCheckInstructions"
+    {
+        "en"    "Already a member? Type {yellow}!gb{default} to verify."
+        "pt"    "Já entrou? Use {yellow}!gb{default} para verificar."
+        "pt_p"    "Já entraste? Usa {yellow}!gb{default} para verificar."
+        "es"    "¿Ya te uniste? Usa {yellow}!gb{default} para verificar."
+        "las"    "¿Ya te uniste? Usa {yellow}!gb{default} para verificar."
+        "ru"    "Уже вступили? Введите {yellow}!gb{default} для проверки."
+        "chi"    "已经加入？输入 {yellow}!gb{default} 验证。"
+        "zho"    "已經加入？輸入 {yellow}!gb{default} 驗證。"
+        "de"    "Schon Mitglied? Nutze {yellow}!gb{default} zur Prüfung."
+        "fr"    "Déjà membre ? Utilise {yellow}!gb{default} pour vérifier."
+        "jp"    "参加済みですか？{yellow}!gb{default} で確認できます。"
+        "ko"    "이미 가입했나요? {yellow}!gb{default}로 확인하세요。"
+    }
+
+}

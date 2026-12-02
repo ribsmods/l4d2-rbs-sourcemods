@@ -4,8 +4,10 @@
 #include <sdktools>
 #include <sdkhooks>
 #include <left4dhooks>
+#include <l4d2_rbs_tab>
 
-#define PLUGIN_VERSION "1.03"
+#define PLUGIN_VERSION "1.05"
+#define AFTERHOURS_SUPER_BHOP "afterhours_super_bhop"
 
 #if !defined DMG_FALL
 #define DMG_FALL              (1 << 5)
@@ -22,11 +24,28 @@
     No hardcoded speed boost.
     No walking speed modification.
 
+    CHANGELOG:
+    1.05 - Replace center-screen BHOP notices with native localized hints.
+           Use a separate SourceMod phrases file for all 12 TAB languages;
+           keep every hint at 70 characters or fewer.
+    1.04 - Require the RBS TAB Super BHOP After Hours preference before
+           building or maintaining a jump chain. Revoke active effects and
+           reset progress when the preference is OFF or unavailable.
+
+    TAB preference behavior:
+
+    - RBS TAB is authoritative; read afterhours_super_bhop directly without caching.
+    - Missing native, failed read, or any value other than "1" means OFF.
+    - TAB handles membership and the After Hours access window.
+    - Only fresh jump presses while enabled count toward MIN_JUMPS.
+    - Turning OFF or losing access ends the chain, releases any wall stick,
+      restores saved maxspeed, and requires a new three-press sequence.
+
     Qualified bhop immunity:
 
-    - Activates after three distinct jump presses.
+    - Activates after three distinct jump presses with Super BHOP enabled in TAB.
     - Blocks fall damage, Spitter acid, and Molotov fire while the chain is active.
-    - Sends localized center-screen activation and deactivation messages.
+    - Sends localized activation and deactivation hints.
     - Any damage hit while qualified refreshes a three-second grounded grace period.
 
     Behavior:
@@ -143,28 +162,6 @@
 
 #define MAX_ENTITY_INDEX       2048
 
-enum RbsLanguage
-{
-    RbsLanguage_English = 0,
-    RbsLanguage_Spanish,
-    RbsLanguage_Portuguese,
-    RbsLanguage_Count
-};
-
-new String:g_sBhopActivated[RbsLanguage_Count][192] =
-{
-    "[RBS BHOP] Bunny hop is active. Keep jumping to maintain it.",
-    "[RBS BHOP] El bunny hop está activo. Sigue saltando para mantenerlo.",
-    "[RBS BHOP] O bunny hop está ativo. Continue pulando para mantê-lo."
-};
-
-new String:g_sBhopDeactivated[RbsLanguage_Count][128] =
-{
-    "[RBS BHOP] Bunny hop is no longer active.",
-    "[RBS BHOP] El bunny hop está desactivado.",
-    "[RBS BHOP] O bunny hop foi desativado."
-};
-
 new bool:g_bActive[MAXPLAYERS + 1];
 new bool:g_bSavedMaxspeed[MAXPLAYERS + 1];
 new bool:g_bWasJumpHeld[MAXPLAYERS + 1];
@@ -211,8 +208,16 @@ public Plugin:myinfo =
     url = ""
 };
 
+public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errMax)
+{
+    MarkNativeAsOptional("RBS_TAB_GetPreference");
+    return APLRes_Success;
+}
+
 public OnPluginStart()
 {
+    LoadTranslations("l4d2_rbs_bhop.phrases");
+
     HookEvent("player_spawn", Event_ResetPlayer, EventHookMode_Post);
     HookEvent("player_death", Event_ResetPlayer, EventHookMode_Post);
     HookEvent("player_team", Event_ResetPlayer, EventHookMode_Post);
@@ -331,6 +336,31 @@ bool:IsValidBhopClient(client)
         && GetClientTeam(client) == 2;
 }
 
+/*
+    Match the RBS WALL preference contract. Read TAB live; membership and
+    the After Hours time window are enforced by the native itself.
+*/
+bool:IsSuperBhopEnabled(client)
+{
+    if (client < 1 || client > MaxClients || !IsClientInGame(client))
+    {
+        return false;
+    }
+
+    if (GetFeatureStatus(FeatureType_Native, "RBS_TAB_GetPreference") != FeatureStatus_Available)
+    {
+        return false;
+    }
+
+    decl String:value[8];
+    if (!RBS_TAB_GetPreference(client, AFTERHOURS_SUPER_BHOP, value, sizeof(value)))
+    {
+        return false;
+    }
+
+    return StrEqual(value, "1");
+}
+
 bool:IsInLedgeState(client)
 {
     if (client < 1 || client > MaxClients || !IsClientInGame(client))
@@ -381,7 +411,10 @@ bool:IsBlockedMove(client)
 
 bool:IsBhopEffectActive(client)
 {
-    return g_bActive[client] && g_iChainJumps[client] >= MIN_JUMPS;
+    return IsValidBhopClient(client)
+        && g_bActive[client]
+        && g_iChainJumps[client] >= MIN_JUMPS
+        && IsSuperBhopEnabled(client);
 }
 
 Float:GetChainGraceTime(client)
@@ -398,7 +431,8 @@ bool:IsLedgeProtectionActive(client)
 {
     if (!IsValidBhopClient(client)
         || !g_bActive[client]
-        || g_iChainJumps[client] < MIN_JUMPS)
+        || g_iChainJumps[client] < MIN_JUMPS
+        || !IsSuperBhopEnabled(client))
     {
         return false;
     }
@@ -715,33 +749,6 @@ bool:CanReceiveBhopNotice(client)
         && GetClientTeam(client) == 2;
 }
 
-GetRbsLanguage(client)
-{
-    new language = GetClientLanguage(client);
-
-    decl String:code[16];
-    decl String:languageName[64];
-    code[0] = '\0';
-    languageName[0] = '\0';
-    GetLanguageInfo(language, code, sizeof(code), languageName, sizeof(languageName));
-
-    if (StrEqual(code, "es", false)
-        || StrEqual(code, "las", false)
-        || StrContains(code, "es", false) == 0)
-    {
-        return RbsLanguage_Spanish;
-    }
-
-    if (StrEqual(code, "bp", false)
-        || StrEqual(code, "pt", false)
-        || StrContains(code, "pt", false) == 0)
-    {
-        return RbsLanguage_Portuguese;
-    }
-
-    return RbsLanguage_English;
-}
-
 NotifyBhopActivated(client)
 {
     if (client < 1 || client > MaxClients || g_bBhopNoticeActive[client])
@@ -756,7 +763,7 @@ NotifyBhopActivated(client)
         return;
     }
 
-    PrintCenterText(client, "%s", g_sBhopActivated[GetRbsLanguage(client)]);
+    PrintHintText(client, "%T", "BHOP_HintActivated", client);
 }
 
 NotifyBhopDeactivated(client)
@@ -773,7 +780,7 @@ NotifyBhopDeactivated(client)
         return;
     }
 
-    PrintCenterText(client, "%s", g_sBhopDeactivated[GetRbsLanguage(client)]);
+    PrintHintText(client, "%T", "BHOP_HintDeactivated", client);
 }
 
 UpdateBhopNotice(client)
@@ -1997,6 +2004,21 @@ StopSpeedMemory(client)
     g_fNextStaggerScan[client] = 0.0;
 }
 
+/*
+    Preference loss cancels both qualified effects and unfinished chains.
+    Preserve the real jump-button state so enabling while held cannot count
+    as a fresh press. The existing ledge re-enable timer still performs cleanup.
+*/
+StopBhopForDisabledPreference(client)
+{
+    StopSpeedMemory(client);
+    g_bLedgeReleasePending[client] = false;
+    g_bHasSafeMotion[client] = false;
+    g_bWallRestickPending[client] = false;
+    g_fWallRestickUntil[client] = 0.0;
+    g_fWallReattachTime[client] = 0.0;
+}
+
 public OnGameFrame()
 {
     new Float:now = GetGameTime();
@@ -2011,6 +2033,12 @@ public OnGameFrame()
         if (!IsValidBhopClient(client))
         {
             StopSpeedMemory(client);
+            continue;
+        }
+
+        if (!IsSuperBhopEnabled(client))
+        {
+            StopBhopForDisabledPreference(client);
             continue;
         }
 
@@ -2151,6 +2179,18 @@ public Action:OnPlayerRunCmd(client, &buttons, &impulse, Float:move[3], Float:an
 
     new bool:wantsJump = (buttons & IN_JUMP) != 0;
 
+    // No jump-chain progress or custom movement while TAB denies Super BHOP.
+    if (!IsSuperBhopEnabled(client))
+    {
+        if (g_bActive[client])
+        {
+            StopBhopForDisabledPreference(client);
+        }
+
+        g_bWasJumpHeld[client] = wantsJump;
+        return Plugin_Continue;
+    }
+
     if (IsInLedgeState(client))
     {
         CancelWallStickHold(client);
@@ -2249,11 +2289,12 @@ public Action:OnPlayerRunCmd(client, &buttons, &impulse, Float:move[3], Float:an
         - Distinct jump presses are counted so holding space for multiple ticks
           does not fake the fall-protection chain count.
     */
-    if (wantsJump)
+    if (wantsJump && (jumpStarted || g_bActive[client]))
     {
         /*
-            Build the chain from real, distinct jump presses. The visible bhop
-            effects remain disabled until the count reaches MIN_JUMPS.
+            Build the chain from real, distinct jump presses while TAB allows it.
+            A held button may refresh an existing chain but cannot start one.
+            The visible effects remain disabled until the count reaches MIN_JUMPS.
         */
         new bool:wasChainActive = g_bActive[client];
 

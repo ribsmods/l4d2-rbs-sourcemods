@@ -6,6 +6,7 @@
 /*
  * L4D2 RBS PDATA - PUBLIC INCLUDE
  *
+ * Version 1.17 - Add chat submission/completion natives for announce-owned chat capture.
  * Version 1.16 - Average the latest 30 stored minute-ping samples and return 0 when a player has no ping history yet.
  * Version 1.15 - Mirror the SourceMod GeoIP city/region-code/code2/region/country interfaces.
  */
@@ -142,6 +143,21 @@ native bool RBSPData_GetRegion(int client, char[] region, int maxlen);
  * @return          True when a non-empty country was resolved; otherwise false.
  */
 native bool RBSPData_GetCountry(int client, char[] country, int maxlen);
+
+/**
+ * Snapshot a human client's original chat, Steam2 ID, name, room and time.
+ * No SQL is executed; the ticket survives client disconnect/slot reuse.
+ * @return  Nonzero ticket, or 0 if the submission could not be captured.
+ */
+native int RBSPData_BeginChat(int client, const char[] original);
+
+/**
+ * Complete a ticket with the English translation (empty = original only).
+ * Queues one original ~ English row for the existing minute transaction.
+ * Expired or previously completed tickets are rejected; no duplicate rows.
+ * @return  True if buffered, false if the ticket is no longer pending.
+ */
+native bool RBSPData_CompleteChat(int ticket, const char[] english);
 
 public SharedPlugin __pl_l4d2_rbs_pdata =
 {

@@ -1,0 +1,51 @@
+"Phrases"
+{
+    "PDATA_TemporaryMember"
+    {
+        "en"       "Thank you for being part of the Group!\nGet perks: press Y to open chat, then type !menu"
+        "pt"       "Obrigado por fazer parte do grupo!\nGanhe perks: pressione Y para abrir o chat e digite !menu"
+        "pt_p"     "Obrigado por fazeres parte do grupo!\nGanha perks: carrega em Y para abrir o chat e escreve !menu"
+        "es"       "¡Gracias por formar parte del grupo!\nGana perks: pulsa Y para abrir el chat y escribe !menu"
+        "las"      "¡Gracias por ser parte del grupo!\n¡Gana perks! Pulsa Y, abre el chat y escribe !menu"
+        "ru"       "Спасибо за участие в группе!\nПолучите perks: нажмите Y, откройте чат и введите !menu"
+        "chi"      "感谢你加入群组！\n领取 perks：按 Y 打开游戏聊天，然后输入 !menu"
+        "zho"      "感謝你加入群組！\n領取 perks：按 Y 開啟遊戲聊天，然後輸入 !menu"
+        "de"       "Danke, dass du Teil der Gruppe bist!\nPerks holen: Y drücken, Chat öffnen und eingeben: !menu"
+        "fr"       "Merci de faire partie du groupe !\nPerks : appuie sur Y pour ouvrir le chat, puis tape !menu"
+        "jp"       "グループに参加してくれてありがとう！\nYでチャットを開き、次のコマンドを入力：!menu"
+        "ko"       "그룹에 가입해 주셔서 감사합니다!\nperks 받기: Y로 채팅을 열고 명령어 입력: !menu"
+    }
+
+    "PDATA_Error"
+    {
+        "#format"  "{1:s}"
+        "en"       "Unable to update membership for {1}."
+        "pt"       "Não foi possível atualizar a participação de {1}."
+        "pt_p"     "Não foi possível atualizar a participação de {1}."
+        "es"       "No se pudo actualizar la membresía de {1}."
+        "las"      "No se pudo actualizar la pertenencia de {1}."
+        "ru"       "Не удалось обновить статус участника для {1}."
+        "chi"      "无法更新 {1} 的成员资格。"
+        "zho"      "無法更新 {1} 的成員資格。"
+        "de"       "Die Mitgliedschaft von {1} konnte nicht aktualisiert werden."
+        "fr"       "Impossible de mettre à jour l’adhésion de {1}."
+        "jp"       "{1} のメンバーシップを更新できませんでした。"
+        "ko"       "{1}님의 그룹 멤버십을 업데이트하지 못했습니다."
+    }
+
+    "PDATA_Banned"
+    {
+        "en"       "You are banned from this server."
+        "pt"       "Você está banido deste servidor."
+        "pt_p"     "Estás banido deste servidor."
+        "es"       "Estás baneado de este servidor."
+        "las"      "Estás baneado de este servidor."
+        "ru"       "Вы заблокированы на этом сервере."
+        "chi"      "你已被此服务器封禁。"
+        "zho"      "你已被此伺服器封鎖。"
+        "de"       "Du bist auf diesem Server gesperrt."
+        "fr"       "Tu es banni de ce serveur."
+        "jp"       "このサーバーからアクセスを禁止されています。"
+        "ko"       "이 서버에서 차단되었습니다."
+    }
+}

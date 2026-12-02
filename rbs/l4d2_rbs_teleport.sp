@@ -7,7 +7,7 @@
 
 #define PLUGIN_NAME                 "l4d2_rbs_teleport"
 #define PLUGIN_AUTHOR               "ribs"
-#define PLUGIN_VERSION              "1.0.13"
+#define PLUGIN_VERSION              "1.0.14"
 
 #define GAMEDATA                    "l4d2_rbs_teleport"
 #define SOUND_COUNTDOWN             "buttons/blip1.wav"
@@ -1985,10 +1985,37 @@ void CloseLastSafeDoor()
     if (entity == INVALID_ENT_REFERENCE)
         return;
 
-    // Close normally, but never force, lock, disable collision, or alter speed.
-    // Anyone caught near the doorway can immediately reopen it.
+    // Close normally and keep player use available. Re-arm the one-shot
+    // output on retries without accumulating duplicate hooks.
+    UnhookSingleEntityOutput(entity, "OnFullyClosed", OnLastSafeDoorFullyClosed);
+    HookSingleEntityOutput(entity, "OnFullyClosed", OnLastSafeDoorFullyClosed, true);
+
     AcceptEntityInput(entity, "Unlock");
     AcceptEntityInput(entity, "Close");
+    AcceptEntityInput(entity, "Unlock");
+}
+
+void OnLastSafeDoorFullyClosed(const char[] output, int caller, int activator, float delay)
+{
+    if (!g_bMapStarted || !g_bSafeAreaTriggered || g_bIsFinalMap)
+        return;
+
+    if (caller != EntRefToEntIndex(g_LastDoor.entRef))
+        return;
+
+    // Run after the close output has been processed. Do not interfere
+    // with the game's normal round-end or map-transition handling.
+    RequestFrame(Frame_UnlockLastSafeDoor, EntIndexToEntRef(caller));
+}
+
+void Frame_UnlockLastSafeDoor(any entRef)
+{
+    if (!g_bMapStarted || !g_bSafeAreaTriggered || g_bIsFinalMap || entRef != g_LastDoor.entRef)
+        return;
+
+    int entity = EntRefToEntIndex(entRef);
+    if (entity != INVALID_ENT_REFERENCE)
+        AcceptEntityInput(entity, "Unlock");
 }
 
 void ActivateElevator()

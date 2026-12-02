@@ -1,0 +1,20 @@
+// RBS Gnome v1.0.3 - Move the pickup announcement into SourceMod translations.
+// Use the same language codes and phrase-file structure as RBS Vote.
+"Phrases"
+{
+    "Gnome_Pickup"
+    {
+        "en"    "{green}[RBS GNOME]{default} Shove the gnome into infected faces. They love it."
+        "pt"    "{green}[RBS GNOME]{default} Empurre o gnomo na cara dos infectados. Eles adoram."
+        "pt_p"  "{green}[RBS GNOME]{default} Empurra o gnomo contra a cara dos infectados. Eles adoram."
+        "es"    "{green}[RBS GNOME]{default} Empuja el gnomo contra la cara de los infectados. Les encanta."
+        "las"   "{green}[RBS GNOME]{default} Empuja el gnomo contra la cara de los infectados. Les encanta."
+        "ru"    "{green}[RBS GNOME]{default} Толкайте гнома прямо в заражённых. Им это нравится."
+        "chi"   "{green}[RBS GNOME]{default} 把侏儒推向感染者的脸。他们可喜欢了。"
+        "zho"   "{green}[RBS GNOME]{default} 把侏儒推向感染者的臉。他們可喜歡了。"
+        "de"    "{green}[RBS GNOME]{default} Schubs den Gartenzwerg den Infizierten ins Gesicht. Sie lieben es."
+        "fr"    "{green}[RBS GNOME]{default} Foncez avec le gnome dans la tête des infectés. Ils adorent ça."
+        "jp"    "{green}[RBS GNOME]{default} ノームを感染者の顔に押しつけよう。みんな大好きだ！"
+        "ko"    "{green}[RBS GNOME]{default} 노움을 감염자 얼굴에 밀어 넣으세요. 아주 좋아합니다."
+    }
+}

@@ -1,29 +1,41 @@
-/*  
-*    Copyright (C) 2021  LuxLuma
-*
-*    This program is free software: you can redistribute it and/or modify
-*    it under the terms of the GNU General Public License as published by
-*    the Free Software Foundation, either version 3 of the License, or
-*    (at your option) any later version.
-*
-*    This program is distributed in the hope that it will be useful,
-*    but WITHOUT ANY WARRANTY; without even the implied warranty of
-*    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-*    GNU General Public License for more details.
-*
-*    You should have received a copy of the GNU General Public License
-*    along with this program.  If not, see <https://www.gnu.org/licenses/>.
-*/
+// RBS LIGHT v0.10.8
+// - RBS TAB owns the preference, ClientPrefs cookie, Steam2 StringMap and TAB+F trigger.
+// - This plugin reads the shared preference only when the normal flashlight is ON.
+// - Missing preference values are treated as OFF.
+// - TAB checks membership before changing the preference; Light never checks membership.
+// - Preserve owner-only ambient lighting, viewmodel attachment and spectator behavior.
+// CHANGELOG:
+// 0.10.8 - Light is a phrase-free mechanic only. TAB owns TAB+F, panel,
+//         membership checks, preference storage and localized hints.
+//         Light only reads extra_light while the flashlight is ON.
+// 0.10.7 - Remove PData membership checks and preference-change notification.
+//         When flashlight is OFF, remove ambient light without reading TAB.
+//         When ON, read extra_light from TAB; missing value means OFF.
+// 0.10.6 - Delegate Extra Lights preference storage, cookies, TAB+F input,
+//         membership hints and status hints to RBS TAB. Read the shared
+//         preference only when the flashlight is on; missing means OFF.
+// 0.10.4 - Preserve Extra Lights across map-change disconnect/reconnect cycles using
+//         a plugin-lifetime StringMap keyed by the player's unvalidated Steam2 ID.
+//         Restore after reconnect; retry identity lookup when it is not ready.
+// 0.10.0 - Remove ClientPrefs loading as a requirement for manually changing
+//         Extra Lights. Cookie restores the local setting when available.
+// 0.9.9 - TAB + F sets Extra Lights to the flashlight's post-command state.
+//        F without TAB leaves the saved setting unchanged.
+// 0.9.8 - Add PData membership gating and concise Extra Lights ON/OFF hints.
+// 0.9.7 - TAB + F toggles the saved extra-light switch; normal F remains active.
+// 0.9.5 - Remove player-facing feedback and phrase dependencies.
+// 0.9.4 - Add private ClientPrefs cookie; default extra light OFF.
 
 #pragma semicolon 1
 
 #include <sourcemod>
 #include <sdktools>
 #include <sdkhooks>
+#include <l4d2_rbs_tab>
 
 #pragma newdecls required
 
-#define PLUGIN_VERSION "0.9.3"
+#define PLUGIN_VERSION "0.10.8"
 
 #define EF_DIMLIGHT 0x004
 #define EF_NODRAW   0x020
@@ -35,14 +47,15 @@
 public Plugin myinfo =
 {
 	name = "l4d2_rbs_light",
-	author = "Lux, modified by ribs",
-	description = "Owner-only ambient room illumination while the flashlight is on",
+	author = "ribs",
+	description = "Extra ambient light mechanic driven by RBS TAB preferences",
 	version = PLUGIN_VERSION,
 	url = "-"
 };
 
 int g_AmbientLightOwner[2048 + 1];
 int g_Spec[MAXPLAYERS + 1];
+
 
 enum struct FlashLightData
 {
@@ -86,9 +99,12 @@ enum struct FlashLightData
 
 	void SetupAmbientLight(int clientToCheck)
 	{
-		// Bots do not need an owner-only client light.
-		if (IsFakeClient(this.m_client))
+		// TAB performs membership checks when the preference is changed.
+		// This plugin only follows flashlight state and reads the preference
+		// while the normal flashlight is ON.
+		if (!IsRealInGameClient(this.m_client))
 		{
+			this.DeleteAmbientLight();
 			return;
 		}
 
@@ -109,6 +125,12 @@ enum struct FlashLightData
 		iFlags = GetEntProp(clientToCheck, Prop_Data, "m_fEffects");
 		if (iFlags & EF_DIMLIGHT)
 		{
+			if (!IsExtraLightPreferenceEnabled(this.m_client))
+			{
+				this.DeleteAmbientLight();
+				return;
+			}
+
 			if (this.MakeAmbientLight())
 			{
 				int weaponRef = GetEntPropEnt(clientToCheck, Prop_Data, "m_hActiveWeapon");
@@ -155,6 +177,12 @@ enum struct FlashLightData
 
 FlashLightData g_FlashLightData[MAXPLAYERS + 1];
 
+public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max)
+{
+	MarkNativeAsOptional("RBS_TAB_GetPreference");
+	return APLRes_Success;
+}
+
 public void OnPluginStart()
 {
 	CreateConVar("l4d2_rbs_light_version", PLUGIN_VERSION, "", FCVAR_NOTIFY | FCVAR_DONTRECORD);
@@ -166,7 +194,7 @@ public void OnPluginStart()
 
 	for (int i = 1; i <= MaxClients; ++i)
 	{
-		if (IsClientInGame(i))
+		if (IsRealInGameClient(i))
 		{
 			OnClientPutInServer(i);
 		}
@@ -183,12 +211,39 @@ public void OnPluginEnd()
 
 public void OnClientPutInServer(int client)
 {
+	if (!IsRealInGameClient(client))
+	{
+		return;
+	}
+
 	SDKHook(client, SDKHook_PreThinkPost, DoLightStuff);
 }
 
 public void OnClientDisconnect(int client)
 {
 	g_FlashLightData[client].DeleteAmbientLight();
+}
+
+bool IsRealInGameClient(int client)
+{
+	return client > 0 && client <= MaxClients
+		&& IsClientInGame(client) && !IsFakeClient(client);
+}
+
+bool IsExtraLightPreferenceEnabled(int client)
+{
+	if (GetFeatureStatus(FeatureType_Native, "RBS_TAB_GetPreference") != FeatureStatus_Available)
+	{
+		return false;
+	}
+
+	char value[16];
+	if (!RBS_TAB_GetPreference(client, "extra_light", value, sizeof(value)))
+	{
+		return false;
+	}
+
+	return StrEqual(value, "1");
 }
 
 public void DoLightStuff(int client)

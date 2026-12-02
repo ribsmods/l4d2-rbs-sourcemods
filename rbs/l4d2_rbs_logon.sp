@@ -14,19 +14,19 @@
  * 8. Write only successful bypass events to logs/l4d2_rbs_logon.log.
  * 9. Every bypass log must include the player's nickname, user ID, Steam2 ID, response code and reason.
  * 10. Announce each bypass to every current human player using the RBS chat format.
- * 11. Keep player-facing text localized in English, Spanish and Brazilian Portuguese.
- * 12. Read each recipient's current SourceMod language when sending a message.
+ * 11. Broadcast one concise, fixed-English error message to every current human player.
+ * 12. Include the affected player's name, Steam error description and numeric response code.
  * 13. Keep using the dedicated l4d2_rbs_logon gamedata file.
  */
 
-// Version 1.00 - Initial release with no-Steam-logon bypass, RBS logging and party announcements.
+// Version 1.01 - Remove internal translations and extra announcements; broadcast one concise English Steam error line.
 
 #include <sourcemod>
 #include <dhooks>
 #include <gamedata_wrapper>
 #include <multicolors>
 
-#define PLUGIN_VERSION "1.00"
+#define PLUGIN_VERSION "1.01"
 #define GAMEDATA_FILE "l4d2_rbs_logon"
 #define RBS_LOGON_LOG_FILE "logs/l4d2_rbs_logon.log"
 
@@ -39,9 +39,8 @@
 #define OFFSET_NAME "CBaseClient->m_Name"
 
 #define CLIENTNAME_TIMED_OUT "%s timed out."
-#define CHAT_PREFIX "\x05[RBSLOGON]\x01"
+#define CHAT_PREFIX "\x05[RBS LOGON]\x01"
 #define MAX_LOG_MESSAGE 1024
-#define MAX_LANGUAGE_CODE_LENGTH 16
 
 Handle g_hSDKCall_GetClient = null;
 Handle g_hSDKCall_GetClientName = null;
@@ -64,13 +63,6 @@ enum EAuthSessionResponse
     k_EAuthSessionResponseAuthTicketCanceled = 6,
     k_EAuthSessionResponseAuthTicketInvalidAlreadyUsed = 7,
     k_EAuthSessionResponseAuthTicketInvalid = 8
-};
-
-enum RbsLanguage
-{
-    RbsLanguage_English = 0,
-    RbsLanguage_Spanish,
-    RbsLanguage_Portuguese
 };
 
 methodmap INetChannel
@@ -263,7 +255,7 @@ void LogBypass(int client, const char[] originalPlayerName, EAuthSessionResponse
         strcopy(steamId, sizeof(steamId), "unavailable");
     }
 
-    GetAuthResponseReason(response, RbsLanguage_English, reason, sizeof(reason));
+    GetAuthResponseReason(response, reason, sizeof(reason));
     SanitizeLogText(playerName, sizeof(playerName));
     SanitizeLogText(steamId, sizeof(steamId));
     SanitizeLogText(reason, sizeof(reason));
@@ -282,9 +274,15 @@ void LogBypass(int client, const char[] originalPlayerName, EAuthSessionResponse
 void AnnounceBypass(const char[] originalPlayerName, EAuthSessionResponse response)
 {
     char playerName[MAX_NAME_LENGTH];
+    char reason[128];
+
     strcopy(playerName, sizeof(playerName), originalPlayerName);
     SanitizeChatText(playerName, sizeof(playerName));
+    GetAuthResponseReason(response, reason, sizeof(reason));
 
+    int responseCode = view_as<int>(response);
+
+    // One concise, fixed-English line, broadcast to every current human player.
     for (int recipient = 1; recipient <= MaxClients; recipient++)
     {
         if (!IsChatRecipient(recipient))
@@ -292,156 +290,36 @@ void AnnounceBypass(const char[] originalPlayerName, EAuthSessionResponse respon
             continue;
         }
 
-        RbsLanguage language = GetRbsLanguage(recipient);
-        char reason[192];
-        GetAuthResponseReason(response, language, reason, sizeof(reason));
-
-        switch (language)
-        {
-            case RbsLanguage_Spanish:
-            {
-                CPrintToChat(
-                    recipient,
-                    "%s \x05%s\x01 tiene un error de inicio de sesión (\x05%s\x01).",
-                    CHAT_PREFIX,
-                    playerName,
-                    reason
-                );
-                CPrintToChat(recipient, "%s No se pueden verificar el rango ni la membresía.", CHAT_PREFIX);
-                CPrintToChat(
-                    recipient,
-                    "%s \x05%s\x01 debe reiniciar el juego para volver a intentar el inicio de sesión de Steam.",
-                    CHAT_PREFIX,
-                    playerName
-                );
-            }
-            case RbsLanguage_Portuguese:
-            {
-                CPrintToChat(
-                    recipient,
-                    "%s \x05%s\x01 está com erro de logon (\x05%s\x01).",
-                    CHAT_PREFIX,
-                    playerName,
-                    reason
-                );
-                CPrintToChat(recipient, "%s O rank e a associação não podem ser verificados.", CHAT_PREFIX);
-                CPrintToChat(
-                    recipient,
-                    "%s \x05%s\x01 deve reiniciar o jogo para tentar o logon da Steam novamente.",
-                    CHAT_PREFIX,
-                    playerName
-                );
-            }
-            default:
-            {
-                CPrintToChat(
-                    recipient,
-                    "%s \x05%s\x01 logon error (\x05%s\x01).",
-                    CHAT_PREFIX,
-                    playerName,
-                    reason
-                );
-                CPrintToChat(recipient, "%s Rank and membership cannot be verified.", CHAT_PREFIX);
-                CPrintToChat(
-                    recipient,
-                    "%s \x05%s\x01 must restart the game to retry Steam logon.",
-                    CHAT_PREFIX,
-                    playerName
-                );
-            }
-        }
+        CPrintToChat(
+            recipient,
+            "%s \x05%s\x01: %s (code %d).",
+            CHAT_PREFIX,
+            playerName,
+            reason,
+            responseCode
+        );
     }
 }
 
 void GetAuthResponseReason(
     EAuthSessionResponse response,
-    RbsLanguage language,
     char[] reason,
     int maxlen
 )
 {
-    switch (language)
+    switch (response)
     {
-        case RbsLanguage_Spanish:
-        {
-            switch (response)
-            {
-                case k_EAuthSessionResponseUserNotConnectedToSteam:
-                    strcopy(reason, maxlen, "el usuario no está conectado a Steam");
-                case k_EAuthSessionResponseAuthTicketCanceled:
-                    strcopy(reason, maxlen, "el ticket de autenticación de Steam fue cancelado");
-                case k_EAuthSessionResponseAuthTicketInvalidAlreadyUsed:
-                    strcopy(reason, maxlen, "el ticket de autenticación de Steam ya fue utilizado");
-                case k_EAuthSessionResponseAuthTicketInvalid:
-                    strcopy(reason, maxlen, "el ticket de autenticación de Steam no es válido");
-                default:
-                    Format(reason, maxlen, "respuesta de autenticación %d", view_as<int>(response));
-            }
-        }
-        case RbsLanguage_Portuguese:
-        {
-            switch (response)
-            {
-                case k_EAuthSessionResponseUserNotConnectedToSteam:
-                    strcopy(reason, maxlen, "o usuário não está conectado à Steam");
-                case k_EAuthSessionResponseAuthTicketCanceled:
-                    strcopy(reason, maxlen, "o ticket de autenticação da Steam foi cancelado");
-                case k_EAuthSessionResponseAuthTicketInvalidAlreadyUsed:
-                    strcopy(reason, maxlen, "o ticket de autenticação da Steam já foi utilizado");
-                case k_EAuthSessionResponseAuthTicketInvalid:
-                    strcopy(reason, maxlen, "o ticket de autenticação da Steam é inválido");
-                default:
-                    Format(reason, maxlen, "resposta de autenticação %d", view_as<int>(response));
-            }
-        }
+        case k_EAuthSessionResponseUserNotConnectedToSteam:
+            strcopy(reason, maxlen, "User not connected to Steam");
+        case k_EAuthSessionResponseAuthTicketCanceled:
+            strcopy(reason, maxlen, "Auth ticket canceled");
+        case k_EAuthSessionResponseAuthTicketInvalidAlreadyUsed:
+            strcopy(reason, maxlen, "Auth ticket already used");
+        case k_EAuthSessionResponseAuthTicketInvalid:
+            strcopy(reason, maxlen, "Invalid auth ticket");
         default:
-        {
-            switch (response)
-            {
-                case k_EAuthSessionResponseUserNotConnectedToSteam:
-                    strcopy(reason, maxlen, "user is not connected to Steam");
-                case k_EAuthSessionResponseAuthTicketCanceled:
-                    strcopy(reason, maxlen, "Steam auth ticket was canceled");
-                case k_EAuthSessionResponseAuthTicketInvalidAlreadyUsed:
-                    strcopy(reason, maxlen, "Steam auth ticket was already used");
-                case k_EAuthSessionResponseAuthTicketInvalid:
-                    strcopy(reason, maxlen, "Steam auth ticket is invalid");
-                default:
-                    Format(reason, maxlen, "auth response %d", view_as<int>(response));
-            }
-        }
+            Format(reason, maxlen, "Steam auth error");
     }
-}
-
-RbsLanguage GetRbsLanguage(int client)
-{
-    if (!IsChatRecipient(client))
-    {
-        return RbsLanguage_English;
-    }
-
-    int languageId = GetClientLanguage(client);
-    if (languageId < 0 || languageId >= GetLanguageCount())
-    {
-        return RbsLanguage_English;
-    }
-
-    char languageCode[MAX_LANGUAGE_CODE_LENGTH];
-    GetLanguageInfo(languageId, languageCode, sizeof(languageCode));
-
-    if (StrEqual(languageCode, "bp", false)
-        || StrContains(languageCode, "pt", false) == 0)
-    {
-        return RbsLanguage_Portuguese;
-    }
-
-    if (StrEqual(languageCode, "las", false)
-        || StrContains(languageCode, "es", false) == 0)
-    {
-        return RbsLanguage_Spanish;
-    }
-
-    return RbsLanguage_English;
 }
 
 bool IsChatRecipient(int client)

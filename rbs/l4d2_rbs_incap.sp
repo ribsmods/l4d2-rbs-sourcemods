@@ -12,89 +12,66 @@
  * 6. Do not write plugin activity to server log files.
  * 7. Keep player-facing text localized in English, Spanish and Brazilian Portuguese.
  * 8. Read each client's current SourceMod language whenever a message is sent.
- * 9. Use the L4D chat color formatting established by l4d2_rbs_block.
+ * 9. Human-only INCAP options read member preferences through RBS_TAB_GetPreference.
+ *    Bot Rescue and Incap Bot check the downed human player's preferences;
+ *    never read TAB preferences for survivor bots.
+ * 10. Bot self-revive is always enabled. Its 30-second countdown starts only
+ *     when every living Survivor is incapacitated or hanging; reset it if not.
+ * 11. Use the L4D chat color formatting established by l4d2_rbs_block.
  */
-// Version 1.17.2 - Allow incap self-revive mash while being revived by another Survivor.
+// Version 1.17.48 - Initialize human ground-incap self-revive after SI release;
+//                   defer the initial prompts until the survivor is free.
+// Version 1.17.47 - Gate Bot Rescue and incapacitated-bot rescue by the
+//                   downed human player's TAB preferences.
+// Version 1.17.46 - Add human TAB preferences; start bot self-revive countdown
+//                   only when every living Survivor is down.
+// Version 1.17.45 - Clarify incap help messages and share one self-revive progress hint.
+// Version 1.17.43 - Allow bot self-revive only when every living Survivor is down.
+// Version 1.17.42 - Remove the optional cross-plugin compatibility native; keep INCAP standalone.
+// Version 1.17.41 - Remove rescue AI/watchdogs; add A/B safe-position history and event teleport.
+// Version 1.17.40 - Existing baseline.
 
 #include <sourcemod>
 #include <sdktools>
-#include <sdkhooks>
 #include <left4dhooks>
 #include <multicolors>
 #include <sourcescramble>
+#include <l4d2_rbs_tab>
 
-#define PLUGIN_VERSION "1.17.38"
+#define PLUGIN_VERSION "1.17.48"
 
 #define TEAM_SURVIVOR 2
 
 #define CRAWL_SPEED 43
 #define NORMAL_USE_RANGE 128.0
 #define BOT_REVIVE_USE_RANGE 70.0
-#define BOT_MOVE_REFRESH_DISTANCE 24.0
-#define LEDGE_APPROACH_STANDOFF 32.0
-#define LEDGE_APPROACH_REACHED_DISTANCE 12.0
-#define BOT_THINK_INTERVAL 1.0
-#define BOT_TELEPORT_INTERVAL 1.0
+#define BOT_REVIVE_CANCEL_COOLDOWN_SECONDS 10.0
+#define SAFE_POSITION_HISTORY_INTERVAL 2.0
+// Full 3D Source-unit distance; 256 units is the approximate one-car-length threshold.
+#define SAFE_POSITION_MIN_DISTANCE 256.0
 #define BOT_TELEPORT_CLOSE_DISTANCE 128.0
-#define BOT_TELEPORT_RECENT_SECONDS 2.0
-#define BOT_INCAP_TELEPORT_COOLDOWN_STEP_SECONDS 5.0
-#define REVIVE_BEGIN_GRACE 0.50
-#define LEDGE_BOT_SELF_REVIVE_SECONDS 30.0
-#define INCAP_BOT_SELF_REVIVE_SECONDS 30.0
+#define INCAP_USE_COOLDOWN_SECONDS 2.0
+#define INCAP_USE_START_GRACE_SECONDS 0.25
+#define LEDGE_BOT_SELF_REVIVE_SECONDS 15.0
+#define INCAP_BOT_SELF_REVIVE_SECONDS 15.0
 #define LEDGE_HUMAN_JUMP_PRESSES 10
 #define LEDGE_HUMAN_DECAY_INTERVAL 0.30
 #define LEDGE_SELF_REVIVE_MASH_DELAY 1.0
 #define INCAP_SELF_REVIVE_MASH_DELAY 1.0
+#define INCAP_PROMPT_DELAY 0.10
 #define INCAP_HUMAN_JUMP_PRESSES 10
 #define INCAP_HUMAN_DECAY_INTERVAL 0.30
 
+#define INCAP_AUTO_REVIVE_PREFERENCE_KEY "incap_auto_revive"
+#define INCAP_CRAWL_PREFERENCE_KEY "incap_crawl"
+#define INCAP_ACTION_PREFERENCE_KEY "incap_action"
+#define INCAP_BOT_RESCUE_PREFERENCE_KEY "bot_rescue"
+#define INCAP_BOT_PREFERENCE_KEY "incap_bot"
+
 #define CHAT_PREFIX "\x05[RBS INCAP]\x01"
-#define MAX_LANGUAGE_CODE_LENGTH 16
 
 #define GAMEDATA_FILE "l4d2_rbs_incap"
 #define PATCH_NO_INCAP_ROUND_END "CheckForDeadPlayers_LiveSurvivorCounterCheckFlag"
-
-
-enum RbsIncapLanguage
-{
-    RbsIncapLanguage_English = 0,
-    RbsIncapLanguage_Spanish,
-    RbsIncapLanguage_Portuguese,
-    RbsIncapLanguage_Count
-};
-
-enum BotTaskType
-{
-    BotTask_None = 0,
-    BotTask_ReviveIncapacitated,
-    BotTask_FindStandingRescuer,
-    BotTask_RescueDominated
-};
-
-
-
-char g_sIncapHelpMessage[RbsIncapLanguage_Count][192] =
-{
-    "Hold \x03W\x01 to crawl and hold \x05E\x01 to help other incapacitated survivors.",
-    "Mantén pulsada \x03W\x01 para arrastrarte y mantén pulsada \x05E\x01 para ayudar a otros supervivientes incapacitados.",
-    "Segure \x03W\x01 para rastejar e segure \x05E\x01 para ajudar outros sobreviventes incapacitados."
-};
-
-
-char g_sLedgeSelfReviveProgress[RbsIncapLanguage_Count][192] =
-{
-    "JUMP to get up. (%d/%d)",
-    "SALTA para levantarte. (%d/%d)",
-    "PULE para se levantar. (%d/%d)"
-};
-
-
-char g_sIncapSelfReviveProgress[RbsIncapLanguage_Count][192] =
-{
-    "JUMP to get up. (%d/%d)",
-    "SALTA para levantarte. (%d/%d)",
-    "PULE para se levantar. (%d/%d)"
-};
 
 ConVar g_hAllowCrawling;
 ConVar g_hCrawlSpeed;
@@ -102,22 +79,24 @@ ConVar g_hCrawlSpeed;
 MemoryPatch g_mpNoIncapRoundEnd = null;
 
 bool g_bIncapUseMaskActive[MAXPLAYERS + 1];
-bool g_bBotMoveCommandActive[MAXPLAYERS + 1];
-float g_fBotMoveDestination[MAXPLAYERS + 1][3];
-float g_fNextBotThink[MAXPLAYERS + 1];
-int g_iBotTarget[MAXPLAYERS + 1];
-Handle g_hBotTeleportTimer = null;
-BotTaskType g_eBotTask[MAXPLAYERS + 1];
-
-bool g_bHasLastSafePosition[MAXPLAYERS + 1];
-float g_fLastSafePosition[MAXPLAYERS + 1][3];
-int g_iLedgeRescueTarget[MAXPLAYERS + 1];
-float g_fLastWatchdogTeleportAt[MAXPLAYERS + 1];
-float g_fIncapWatchdogTeleportBlockedUntil[MAXPLAYERS + 1][MAXPLAYERS + 1];
-int g_iIncapWatchdogTeleportAttempts[MAXPLAYERS + 1][MAXPLAYERS + 1];
-
 int g_iRevivePartner[MAXPLAYERS + 1];
-float g_fReviveBeginGraceUntil[MAXPLAYERS + 1];
+bool g_bBotReviveActive[MAXPLAYERS + 1];
+bool g_bBotReviveEndPending[MAXPLAYERS + 1];
+int g_iBotReviveTarget[MAXPLAYERS + 1];
+float g_fBotReviveCooldownUntil[MAXPLAYERS + 1];
+bool g_bIncapUseRequiresRelease[MAXPLAYERS + 1];
+float g_fIncapUseMaskStartedAt[MAXPLAYERS + 1];
+float g_fIncapUseCooldownUntil[MAXPLAYERS + 1];
+
+Handle g_hSafePositionHistoryTimer = null;
+
+bool g_bHasSafePositionA[MAXPLAYERS + 1];
+bool g_bHasSafePositionB[MAXPLAYERS + 1];
+float g_fSafePositionA[MAXPLAYERS + 1][3];
+float g_fSafePositionB[MAXPLAYERS + 1][3];
+// True means the next accepted sample is written to B and compared with A.
+// False means the next accepted sample is written to A and compared with B.
+bool g_bNextSafePositionIsB[MAXPLAYERS + 1];
 
 float g_fLedgeGrabStartedAt[MAXPLAYERS + 1];
 int g_iLedgeJumpPresses[MAXPLAYERS + 1];
@@ -130,10 +109,12 @@ int g_iIncapJumpPresses[MAXPLAYERS + 1];
 bool g_bIncapJumpHeld[MAXPLAYERS + 1];
 bool g_bIncapSelfReviveTriggered[MAXPLAYERS + 1];
 bool g_bIncapSelfReviveMashEnabled[MAXPLAYERS + 1];
+bool g_bIncapPromptsShown[MAXPLAYERS + 1];
 float g_fIncapStartedAt[MAXPLAYERS + 1];
 float g_fNextIncapDecayAt[MAXPLAYERS + 1];
-// are controlled during the mash interaction window.
 
+// Shared bot fallback timer: starts only when all living Survivors are down.
+float g_fAllLivingSurvivorsDownStartedAt;
 
 public Plugin myinfo =
 {
@@ -152,15 +133,17 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errMax)
         return APLRes_SilentFailure;
     }
 
-    MarkNativeAsOptional("L4D2_CommandABot");
     MarkNativeAsOptional("L4D_FindUseEntity");
     MarkNativeAsOptional("L4D2_GetSpecialInfectedDominatingMe");
+    MarkNativeAsOptional("RBS_TAB_GetPreference");
 
     return APLRes_Success;
 }
 
 public void OnPluginStart()
 {
+    LoadTranslations("l4d2_rbs_incap.phrases");
+
     GameData gameData = new GameData(GAMEDATA_FILE);
     if (gameData == null)
     {
@@ -180,7 +163,6 @@ public void OnPluginStart()
     HookEvent("player_spawn", Event_PlayerReset, EventHookMode_Post);
     HookEvent("player_team", Event_PlayerReset, EventHookMode_Post);
 
-    HookEvent("player_incapacitated_start", Event_PlayerIncapacitatedStart, EventHookMode_Post);
     HookEvent("player_incapacitated", Event_PlayerIncapacitated, EventHookMode_Post);
     HookEvent("player_ledge_grab", Event_PlayerLedgeGrab, EventHookMode_Post);
 
@@ -188,32 +170,33 @@ public void OnPluginStart()
     HookEvent("revive_end", Event_ReviveEnd, EventHookMode_Post);
     HookEvent("revive_success", Event_ReviveSuccess, EventHookMode_Post);
 
-        HookEvent("player_bot_replace", Event_PlayerBotReplace, EventHookMode_Post);
+    HookEvent("player_bot_replace", Event_PlayerBotReplace, EventHookMode_Post);
     HookEvent("bot_player_replace", Event_BotPlayerReplace, EventHookMode_Post);
 
     for (int client = 1; client <= MaxClients; client++)
     {
-        ResetClientState(client, false);
-
-        if (IsClientInGame(client))
-        {
-            SDKHook(client, SDKHook_OnTakeDamage, OnSurvivorTakeDamage);
-        }
+        ResetClientState(client);
     }
 
     EnableCrawling();
-    StartBotTeleportTimer();
+    StartSafePositionHistoryTimer();
 }
 
 public void OnAllPluginsLoaded()
 {
-    if (GetFeatureStatus(FeatureType_Native, "L4D2_CommandABot") != FeatureStatus_Available
-        || GetFeatureStatus(FeatureType_Native, "L4D_FindUseEntity") != FeatureStatus_Available
+    if (GetFeatureStatus(FeatureType_Capability, FEATURECAP_PLAYERRUNCMD_11PARAMS)
+            != FeatureStatus_Available)
+    {
+        SetFailState("This plugin requires the 11-parameter OnPlayerRunCmd capability for mouse input detection.");
+        return;
+    }
+
+    if (GetFeatureStatus(FeatureType_Native, "L4D_FindUseEntity") != FeatureStatus_Available
         || GetFeatureStatus(FeatureType_Native, "L4D_ReviveSurvivor") != FeatureStatus_Available
         || GetFeatureStatus(FeatureType_Native, "L4D_StopBeingRevived") != FeatureStatus_Available)
     {
         SetFailState(
-            "This plugin requires Left4DHooks with L4D2_CommandABot, L4D_FindUseEntity, L4D_ReviveSurvivor and L4D_StopBeingRevived."
+            "This plugin requires Left4DHooks with L4D_FindUseEntity, L4D_ReviveSurvivor and L4D_StopBeingRevived."
         );
     }
 }
@@ -221,12 +204,12 @@ public void OnAllPluginsLoaded()
 public void OnMapStart()
 {
     EnableCrawling();
-    StartBotTeleportTimer();
+    StartSafePositionHistoryTimer();
 }
 
 public void OnMapEnd()
 {
-    StopBotTeleportTimer();
+    StopSafePositionHistoryTimer();
 }
 
 public void OnConfigsExecuted()
@@ -236,18 +219,19 @@ public void OnConfigsExecuted()
 
 public void OnClientPutInServer(int client)
 {
-    ResetClientState(client, false);
-    SDKHook(client, SDKHook_OnTakeDamage, OnSurvivorTakeDamage);
+    ResetClientState(client);
+    UpdateAllLivingSurvivorsDownTimer();
 }
 
 public void OnClientDisconnect(int client)
 {
-    ResetClientState(client, false);
+    ResetClientState(client);
+    UpdateAllLivingSurvivorsDownTimer();
 }
 
 public void OnPluginEnd()
 {
-    StopBotTeleportTimer();
+    StopSafePositionHistoryTimer();
 
     if (g_mpNoIncapRoundEnd != null)
     {
@@ -257,12 +241,7 @@ public void OnPluginEnd()
 
     for (int client = 1; client <= MaxClients; client++)
     {
-        ResetBotMoveCommand(client);
-        EndIncapUseMask(client, true);
-
-        if (IsClientInGame(client))
-        {
-        }
+        EndIncapUseMask(client, true, false);
     }
 }
 
@@ -296,16 +275,18 @@ void Event_ResetRound(Event event, const char[] name, bool dontBroadcast)
 
     if (StrEqual(name, "round_start", false))
     {
-        StartBotTeleportTimer();
+        StartSafePositionHistoryTimer();
     }
     else
     {
-        StopBotTeleportTimer();
+        StopSafePositionHistoryTimer();
     }
+
+    g_fAllLivingSurvivorsDownStartedAt = 0.0;
 
     for (int client = 1; client <= MaxClients; client++)
     {
-        ResetClientState(client, false);
+        ResetClientState(client);
     }
 }
 
@@ -317,17 +298,8 @@ void Event_PlayerReset(Event event, const char[] name, bool dontBroadcast)
         return;
     }
 
-    ResetClientState(client, false);
-    ClearBotTasksTargetingClient(client);
-}
-
-void Event_PlayerIncapacitatedStart(Event event, const char[] name, bool dontBroadcast)
-{
-    int client = GetClientOfUserId(event.GetInt("userid"));
-    if (!IsAliveSurvivor(client))
-    {
-        return;
-    }
+    ResetClientState(client);
+    UpdateAllLivingSurvivorsDownTimer();
 }
 
 void Event_PlayerIncapacitated(Event event, const char[] name, bool dontBroadcast)
@@ -338,42 +310,22 @@ void Event_PlayerIncapacitated(Event event, const char[] name, bool dontBroadcas
         return;
     }
 
-    ResetBotTask(client);
-    g_fNextBotThink[client] = 0.0;
-    ClearIncapWatchdogRescueStateForTarget(client);
     BeginIncapSelfReviveState(client);
+    UpdateAllLivingSurvivorsDownTimer();
 
-    if (!IsFakeClient(client))
+    if (IsBlackWhiteSurvivor(client))
     {
-        // The incap event can fire just before Charger/other domination
-        // sendprops are updated. Defer the prompt briefly, then validate the
-        // state again so a pummelled Survivor never sees the self-revive hint.
-        CreateTimer(
-            0.10,
-            Timer_ShowIncapPrompts,
-            GetClientUserId(client),
-            TIMER_FLAG_NO_MAPCHANGE
-        );
-    }
-}
-
-public Action Timer_ShowIncapPrompts(Handle timer, any userId)
-{
-    int client = GetClientOfUserId(userId);
-    if (client <= 0
-        || !IsAliveSurvivor(client)
-        || IsFakeClient(client)
-        || !IsIncapacitatedSurvivor(client)
-        || IsLedgeHanging(client)
-        || IsSurvivorDominated(client)
-        || g_fIncapStartedAt[client] <= 0.0)
-    {
-        return Plugin_Stop;
+        return;
     }
 
-    PrintIncapHelp(client);
-    PrintIncapSelfReviveProgress(client);
-    return Plugin_Stop;
+    // Emergency teleport is triggered only by this real human ground-incap event.
+    // Dominated-only states and ledge hangs never trigger a teleport.
+    if (!IsFakeClient(client)
+        && IsIncapacitatedSurvivor(client)
+        && !IsLedgeHanging(client))
+    {
+        TeleportEligibleBotToIncapacitatedHuman(client);
+    }
 }
 
 void Event_PlayerLedgeGrab(Event event, const char[] name, bool dontBroadcast)
@@ -385,6 +337,7 @@ void Event_PlayerLedgeGrab(Event event, const char[] name, bool dontBroadcast)
     }
 
     BeginLedgeSelfReviveState(client);
+    UpdateAllLivingSurvivorsDownTimer();
 
     if (IsBlackWhiteSurvivor(client))
     {
@@ -404,12 +357,16 @@ void Event_ReviveBegin(Event event, const char[] name, bool dontBroadcast)
 
     SetRevivePair(reviver, subject);
 
-    // Do not clear the watchdog retry state here. Starting a revive does not
-    // mean the rescue is finished; if it is interrupted, the next teleport for
-    // this same bot/target pair must use the next stacked cooldown.
-
-    ResetBotMoveCommand(reviver);
-    ResetBotMoveCommand(subject);
+    // Track only the special case where an incapacitated bot temporarily
+    // removes its incap flag to perform this plugin's stationary human rescue.
+    if (IsAliveSurvivorBot(reviver)
+        && g_bIncapUseMaskActive[reviver]
+        && IsValidNearbyIncapacitatedHuman(reviver, subject))
+    {
+        g_bBotReviveActive[reviver] = true;
+        g_bBotReviveEndPending[reviver] = false;
+        g_iBotReviveTarget[reviver] = subject;
+    }
 }
 
 void Event_ReviveEnd(Event event, const char[] name, bool dontBroadcast)
@@ -419,15 +376,72 @@ void Event_ReviveEnd(Event event, const char[] name, bool dontBroadcast)
 
     ClearRevivePair(reviver, subject);
 
-    if (IsIncapacitatedSurvivor(reviver) && IsFakeClient(reviver))
+    if (IsAliveSurvivorBot(reviver))
     {
-        RestartBotTaskTiming(reviver);
+        if (g_bBotReviveActive[reviver]
+            && g_iBotReviveTarget[reviver] == subject)
+        {
+            // Restore the bot's incap state immediately when the vanilla
+            // revive action ends. A short deferred check distinguishes a
+            // cancelled attempt from a successful revive.
+            EndIncapUseMask(reviver, true, false);
+            SetIncapProp(reviver, true);
+
+            g_bBotReviveActive[reviver] = false;
+            g_bBotReviveEndPending[reviver] = true;
+            // Start the cancellation window at the actual end of the attempt.
+            // A success event (or a revived subject detected below) clears it.
+            g_fBotReviveCooldownUntil[reviver] =
+                GetGameTime() + BOT_REVIVE_CANCEL_COOLDOWN_SECONDS;
+
+            DataPack pack;
+            CreateDataTimer(
+                0.10,
+                Timer_ResolveBotReviveEnd,
+                pack,
+                TIMER_FLAG_NO_MAPCHANGE
+            );
+            pack.WriteCell(GetClientUserId(reviver));
+        }
+        else
+        {
+            // Never apply the human E-interaction cooldown to bots.
+            EndIncapUseMask(reviver, true, false);
+        }
+    }
+    else
+    {
+        // Human incapacitated revivers retain their existing two-second E
+        // cooldown after the vanilla interaction ends.
+        EndIncapUseMask(reviver, true, true);
     }
 
-    if (IsIncapacitatedSurvivor(subject) && IsFakeClient(subject))
+    // If an interaction was interrupted, its incapacitated subject must remain
+    // incapacitated as well.
+    if (IsAliveSurvivor(subject) && IsIncapacitatedSurvivor(subject))
     {
-        RestartBotTaskTiming(subject);
+        EndIncapUseMask(subject, true, false);
     }
+}
+
+public Action Timer_ResolveBotReviveEnd(Handle timer, DataPack pack)
+{
+    pack.Reset();
+
+    int bot = GetClientOfUserId(pack.ReadCell());
+
+    if (!IsAliveSurvivorBot(bot) || !g_bBotReviveEndPending[bot])
+    {
+        return Plugin_Stop;
+    }
+
+    // A matching revive_success event clears the pending state before this
+    // timer runs. If the state is still pending, the bot's revive was cancelled
+    // and the ten-second deadline started by Event_ReviveEnd remains active.
+    g_bBotReviveEndPending[bot] = false;
+    g_iBotReviveTarget[bot] = 0;
+
+    return Plugin_Stop;
 }
 
 void Event_ReviveSuccess(Event event, const char[] name, bool dontBroadcast)
@@ -436,25 +450,47 @@ void Event_ReviveSuccess(Event event, const char[] name, bool dontBroadcast)
     int subject = GetClientOfUserId(event.GetInt("subject"));
 
     ClearRevivePair(reviver, subject);
-    ClearIncapWatchdogRescueStateForTarget(subject);
+
+    if (IsAliveSurvivorBot(reviver)
+        && (g_bBotReviveActive[reviver] || g_bBotReviveEndPending[reviver])
+        && g_iBotReviveTarget[reviver] == subject)
+    {
+        // A successful rescue also returns the bot to incap immediately, but
+        // unlike a cancellation it never starts the ten-second cooldown.
+        EndIncapUseMask(reviver, true, false);
+        SetIncapProp(reviver, true);
+
+        g_bBotReviveActive[reviver] = false;
+        g_bBotReviveEndPending[reviver] = false;
+        g_iBotReviveTarget[reviver] = 0;
+        g_fBotReviveCooldownUntil[reviver] = 0.0;
+    }
+    else if (!IsFakeClient(reviver))
+    {
+        EndIncapUseMask(reviver, true, true);
+    }
 
     if (subject > 0)
     {
         ResetLedgeSelfReviveState(subject);
-        EndIncapUseMask(subject, false);
-        ResetBotTask(subject);
+        ResetIncapSelfReviveState(subject);
+        EndIncapUseMask(subject, false, false);
     }
+
+    UpdateAllLivingSurvivorsDownTimer();
 }
 
 public void L4D2_OnRevived(int client)
 {
+    ClearRevivePairForClient(client);
     ResetLedgeSelfReviveState(client);
     ResetIncapSelfReviveState(client);
-    ClearRevivePairForClient(client);
-    ClearIncapWatchdogRescueStateForTarget(client);
-    EndIncapUseMask(client, false);
-    ResetBotTask(client);
+    EndIncapUseMask(client, false, false);
+    g_fIncapUseCooldownUntil[client] = 0.0;
+    g_bIncapUseRequiresRelease[client] = false;
+    UpdateAllLivingSurvivorsDownTimer();
 }
+
 void Event_PlayerBotReplace(Event event, const char[] name, bool dontBroadcast)
 {
     int player = GetClientOfUserId(event.GetInt("player"));
@@ -462,13 +498,10 @@ void Event_PlayerBotReplace(Event event, const char[] name, bool dontBroadcast)
 
     TransferSafePositionState(player, bot);
     TransferLedgeSelfReviveState(player, bot);
-    ResetBotTask(player);
-    ResetBotTask(bot);
 
-    if (IsIncapacitatedSurvivor(bot))
-    {
-        RestartBotTaskTiming(bot);
-    }
+    EndIncapUseMask(player, false, false);
+    EndIncapUseMask(bot, false, false);
+    UpdateAllLivingSurvivorsDownTimer();
 }
 
 void Event_BotPlayerReplace(Event event, const char[] name, bool dontBroadcast)
@@ -478,12 +511,10 @@ void Event_BotPlayerReplace(Event event, const char[] name, bool dontBroadcast)
 
     TransferSafePositionState(bot, player);
     TransferLedgeSelfReviveState(bot, player);
-    ResetBotTask(bot);
-    ResetBotTask(player);
 
-    if (IsIncapacitatedSurvivor(player))
-    {
-    }
+    EndIncapUseMask(bot, false, false);
+    EndIncapUseMask(player, false, false);
+    UpdateAllLivingSurvivorsDownTimer();
 }
 
 void EnableCrawling()
@@ -500,14 +531,55 @@ void EnableCrawling()
 }
 
 
-
-public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3], float angles[3], int &weapon)
+bool IsHumanPreferenceClient(int client)
 {
+    return client > 0
+        && client <= MaxClients
+        && IsClientInGame(client)
+        && !IsFakeClient(client);
+}
+
+bool GetClientBooleanPreference(int client, const char[] preference)
+{
+    if (!IsHumanPreferenceClient(client)
+        || GetFeatureStatus(FeatureType_Native, "RBS_TAB_GetPreference")
+            != FeatureStatus_Available)
+    {
+        return false;
+    }
+
+    char value[24];
+    if (!RBS_TAB_GetPreference(client, preference, value, sizeof(value)))
+    {
+        return false;
+    }
+
+    return StrEqual(value, "1", false)
+        || StrEqual(value, "true", false)
+        || StrEqual(value, "on", false);
+}
+
+public Action OnPlayerRunCmd(
+    int client,
+    int &buttons,
+    int &impulse,
+    float vel[3],
+    float angles[3],
+    int &weapon,
+    int &subtype,
+    int &cmdnum,
+    int &tickcount,
+    int &seed,
+    int mouse[2]
+)
+{
+    UpdateAllLivingSurvivorsDownTimer();
+
     if (!IsAliveSurvivor(client))
     {
         ResetLedgeSelfReviveState(client);
-        EndIncapUseMask(client, false);
-        ResetBotTask(client);
+        ResetIncapSelfReviveState(client);
+        EndIncapUseMask(client, false, false);
         return Plugin_Continue;
     }
 
@@ -521,20 +593,22 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
     }
 
     bool treatingAsIncap = IsTreatingAsIncapacitated(client);
-    if (treatingAsIncap)
+    if (treatingAsIncap && !IsLedgeHanging(client))
     {
+        if (!IsControlledByInfected(client))
+        {
+            ProcessIncapSelfRevive(client, buttons);
+        }
+        else if (!IsFakeClient(client) && g_fIncapStartedAt[client] > 0.0)
+        {
+            // A pin can begin after player_incapacitated. Restart the human
+            // mash window only after the infected releases the survivor.
+            ResetIncapSelfReviveState(client);
+        }
     }
 
-
-    if (IsTreatingAsIncapacitated(client)
-        && !IsLedgeHanging(client)
-        && !IsControlledByInfected(client))
-    {
-        // Allow self-revive mashing while another Survivor is reviving this
-        // player. The normal revive will still continue, but successful jumps
-        // can bring the player back faster.
-        ProcessIncapSelfRevive(client, buttons);
-    }
+    // Self-revive may have completed during this command.
+    treatingAsIncap = IsTreatingAsIncapacitated(client);
 
     if (IsFakeClient(client))
     {
@@ -545,519 +619,243 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float vel[3
                 : Plugin_Continue;
         }
 
-        EndIncapUseMask(client, false);
-        return RunStandingBot(client, buttons, vel, angles)
-            ? Plugin_Changed
-            : Plugin_Continue;
+        EndIncapUseMask(client, false, false);
+        // INCAP does not manage standing-bot AI or movement.
+        return Plugin_Continue;
     }
-
-    ResetBotTask(client);
 
     if (!treatingAsIncap)
     {
-        EndIncapUseMask(client, false);
+        EndIncapUseMask(client, false, false);
         return Plugin_Continue;
     }
 
-    if (IsLedgeHanging(client) || IsControlledByInfected(client) || IsBeingRevived(client))
+    if (IsLedgeHanging(client)
+        || IsControlledByInfected(client)
+        || IsBeingRevived(client))
     {
-        EndIncapUseMask(client, true);
+        EndIncapUseMask(client, true, true);
         return Plugin_Continue;
     }
 
-    if ((buttons & IN_USE) != 0 && ShouldAllowNormalUse(client))
+    bool usePressed = (buttons & IN_USE) != 0;
+    if (!usePressed)
+    {
+        g_bIncapUseRequiresRelease[client] = false;
+    }
+
+    // Validate E against the original input before applying the crawl lock.
+    bool validUseInput = IsStationaryIncapUseInput(buttons, vel, mouse);
+    bool crawlInputChanged = false;
+
+    if (IsIncapacitatedSurvivor(client)
+        && !GetClientBooleanPreference(client, INCAP_CRAWL_PREFERENCE_KEY))
+    {
+        int originalButtons = buttons;
+        float originalForward = vel[0];
+        float originalSide = vel[1];
+
+        buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+        vel[0] = 0.0;
+        vel[1] = 0.0;
+
+        crawlInputChanged = buttons != originalButtons
+            || originalForward != vel[0]
+            || originalSide != vel[1];
+    }
+
+    // Incap Action controls only human E-use. Bot rescue AI is handled above.
+    if (!GetClientBooleanPreference(client, INCAP_ACTION_PREFERENCE_KEY))
+    {
+        if (g_bIncapUseMaskActive[client])
+        {
+            EndIncapUseMask(client, true, false);
+        }
+
+        return crawlInputChanged ? Plugin_Changed : Plugin_Continue;
+    }
+
+    if (g_bIncapUseMaskActive[client])
+    {
+        if (!validUseInput)
+        {
+            EndIncapUseMask(client, true, true);
+            buttons &= ~IN_USE;
+            return Plugin_Changed;
+        }
+
+        // Give the engine a brief window to register the vanilla action after
+        // the incap flag is cleared. Once registered, keep the mask only while
+        // the revive/use action remains active.
+        if (IsIncapUseActionActive(client)
+            || GetGameTime() - g_fIncapUseMaskStartedAt[client]
+                <= INCAP_USE_START_GRACE_SECONDS)
+        {
+            return Plugin_Continue;
+        }
+
+        EndIncapUseMask(client, true, true);
+        buttons &= ~IN_USE;
+        return Plugin_Changed;
+    }
+
+    if (g_bIncapUseRequiresRelease[client])
+    {
+        if (usePressed)
+        {
+            buttons &= ~IN_USE;
+            return Plugin_Changed;
+        }
+
+        return crawlInputChanged ? Plugin_Changed : Plugin_Continue;
+    }
+
+    if (!validUseInput)
+    {
+        return crawlInputChanged ? Plugin_Changed : Plugin_Continue;
+    }
+
+    if (GetGameTime() < g_fIncapUseCooldownUntil[client])
+    {
+        // Require a fresh E press after the cooldown, not merely continued hold.
+        g_bIncapUseRequiresRelease[client] = true;
+        buttons &= ~IN_USE;
+        return Plugin_Changed;
+    }
+
+    if (ShouldAllowNormalUse(client))
     {
         BeginIncapUseMask(client);
     }
-    else
+
+    return crawlInputChanged ? Plugin_Changed : Plugin_Continue;
+}
+
+bool IsStationaryIncapUseInput(
+    int buttons,
+    const float vel[3],
+    const int mouse[2]
+)
+{
+    // E must be the only held action button during the temporary flag window.
+    if ((buttons & IN_USE) == 0 || (buttons & ~IN_USE) != 0)
     {
-        EndIncapUseMask(client, true);
+        return false;
     }
 
-    return Plugin_Continue;
+    if (mouse[0] != 0 || mouse[1] != 0)
+    {
+        return false;
+    }
+
+    if (vel[0] > 1.0 || vel[0] < -1.0
+        || vel[1] > 1.0 || vel[1] < -1.0)
+    {
+        return false;
+    }
+
+    return true;
 }
 
 bool RunIncapacitatedBot(int client, int &buttons, float vel[3], float angles[3])
 {
-    if (MaintainDominatedRescueAssignment(client))
+    if (!IsTreatingAsIncapacitated(client))
     {
-        EndIncapUseMask(client, true);
         return false;
     }
 
-    if (IsBotReservedForLedgeRescue(client))
+    if (IsBlackWhiteSurvivor(client))
     {
-        g_iBotTarget[client] = 0;
-        g_eBotTask[client] = BotTask_None;
-        return RunReservedLedgeRescue(client, buttons, vel, angles);
+        EndIncapUseMask(client, true, false);
+        return false;
     }
+
+    if (IsControlledByInfected(client))
+    {
+        EndIncapUseMask(client, true, false);
+        return false;
+    }
+
+    int originalButtons = buttons;
+    float originalForward = vel[0];
+    float originalSide = vel[1];
+
+    // Incapacitated bots never crawl or navigate, including while another
+    // Survivor is reviving them. They remain stationary.
+    StopBotMovement(buttons, vel);
+
+    bool changed = buttons != originalButtons
+        || originalForward != vel[0]
+        || originalSide != vel[1];
 
     if (IsBeingRevived(client))
     {
-        ResetBotTask(client);
-        EndIncapUseMask(client, true);
-        return false;
+        EndIncapUseMask(client, true, false);
+        return changed;
     }
 
-    if (IsLedgeHanging(client) || IsControlledByInfected(client))
+    // After a cancelled rescue, keep the bot incapacitated and stationary
+    // until the ten-second retry cooldown has expired.
+    if (g_bBotReviveEndPending[client]
+        || GetGameTime() < g_fBotReviveCooldownUntil[client])
     {
-        ResetBotTask(client);
-        EndIncapUseMask(client, true);
-        return false;
+        EndIncapUseMask(client, true, false);
+        int beforeUseButtons = buttons;
+        buttons &= ~IN_USE;
+        return changed || buttons != beforeUseButtons;
     }
 
-    int reviveTarget = GetClientReviveTarget(client);
-    if (reviveTarget > 0)
-    {
-        // Ledge pull-ups use a different interaction point and positioning than
-        // normal revives. Leave the bot's controls untouched so the native AI
-        // can hold the rescue without this plugin repeatedly interrupting it.
-        if (IsLedgeHanging(reviveTarget))
-        {
-            ResetBotTask(client);
-            EndIncapUseMask(client, true);
-            return false;
-        }
-
-        ResetBotMoveCommand(client);
-        AimAtClient(client, reviveTarget, angles);
-        StopBotMovement(buttons, vel);
-        buttons |= IN_USE;
-        BeginIncapUseMask(client);
-        return true;
-    }
-
-    UpdateBotTask(client, true);
-
-    int target = g_iBotTarget[client];
+    int target = GetClientReviveTarget(client);
     if (target <= 0)
     {
-        ResetBotMoveCommand(client);
-        EndIncapUseMask(client, true);
-        return false;
+        target = FindNearbyIncapacitatedHuman(client, BOT_REVIVE_USE_RANGE);
     }
 
-    target = g_iBotTarget[client];
-    if (target <= 0 || !IsClientInGame(target))
+    if (target <= 0 || !IsValidNearbyIncapacitatedHuman(client, target))
     {
-        EndIncapUseMask(client, true);
-        return false;
+        EndIncapUseMask(client, true, false);
+        int beforeUseButtons = buttons;
+        buttons &= ~IN_USE;
+        return changed || buttons != beforeUseButtons;
     }
 
-    if (g_eBotTask[client] == BotTask_ReviveIncapacitated)
-    {
-        ResetBotMoveCommand(client);
-        AimAtClient(client, target, angles);
-
-        if (IsCloseEnough(client, target, BOT_REVIVE_USE_RANGE))
-        {
-            StopBotMovement(buttons, vel);
-            buttons |= IN_USE;
-            BeginIncapUseMask(client);
-            return true;
-        }
-
-        EndIncapUseMask(client, true);
-        buttons |= IN_FORWARD;
-        buttons &= ~IN_BACK;
-        vel[0] = float(CRAWL_SPEED);
-        vel[1] = 0.0;
-        return true;
-    }
-
-    if (g_eBotTask[client] == BotTask_FindStandingRescuer)
-    {
-        EndIncapUseMask(client, true);
-
-        if (IsCloseEnough(client, target, NORMAL_USE_RANGE))
-        {
-            ResetBotMoveCommand(client);
-            StopBotMovement(buttons, vel);
-            return true;
-        }
-
-        if (!g_bBotMoveCommandActive[client])
-        {
-            CommandBotToTarget(client, target);
-        }
-
-        return false;
-    }
-
-    return false;
-}
-
-bool RunStandingBot(int client, int &buttons, float vel[3], float angles[3])
-{
-    if (MaintainDominatedRescueAssignment(client))
-    {
-        return false;
-    }
-
-    // A bot moved to a ledge Survivor's last safe position receives an explicit
-    // rescue order. Before the pull-up starts, line it up and hold USE. Once the
-    // game reports the correct revive target, stop forcing aim/movement so the
-    // native ledge animation is not repeatedly interrupted.
-    if (IsBotReservedForLedgeRescue(client))
-    {
-        // The teleport path already cleared any previous task. Keep the ledge
-        // movement command alive between command frames until use range is met.
-        g_iBotTarget[client] = 0;
-        g_eBotTask[client] = BotTask_None;
-        return RunReservedLedgeRescue(client, buttons, vel, angles);
-    }
-
-    if (IsLedgeHanging(client) || IsControlledByInfected(client) || IsBeingRevived(client))
-    {
-        ResetBotTask(client);
-        return false;
-    }
-
-    int reviveTarget = GetClientReviveTarget(client);
-    if (reviveTarget > 0)
-    {
-        // Do not override a native bot while it is pulling a Survivor up from
-        // a ledge. Forced eye-position aiming and IN_USE handling can make the
-        // bot repeatedly start and release the ledge rescue.
-        if (IsLedgeHanging(reviveTarget))
-        {
-            ResetBotTask(client);
-            return false;
-        }
-
-        ResetBotMoveCommand(client);
-        AimAtClient(client, reviveTarget, angles);
-        StopBotMovement(buttons, vel);
-        buttons |= IN_USE;
-        return true;
-    }
-
-    UpdateBotTask(client, false);
-
-    int target = g_iBotTarget[client];
-    if (target <= 0)
-    {
-        ResetBotMoveCommand(client);
-        return false;
-    }
-
-    target = g_iBotTarget[client];
-    if (target <= 0 || !IsClientInGame(target))
-    {
-        return false;
-    }
-
+    // The bot only attempts a vanilla revive when a downed human is already
+    // within range. It never moves towards the target.
     AimAtClient(client, target, angles);
-
-    if (IsCloseEnough(client, target, BOT_REVIVE_USE_RANGE))
-    {
-        ResetBotMoveCommand(client);
-        StopBotMovement(buttons, vel);
-        buttons |= IN_USE;
-        return true;
-    }
-
-    // Keep refreshing the destination while the incapacitated Survivor crawls.
-    // CommandBotToTarget only replaces the active command after the target
-    // has moved far enough to require a new path.
-    CommandBotToTarget(client, target);
-
-    return false;
-}
-
-bool RunReservedLedgeRescue(
-    int client,
-    int &buttons,
-    float vel[3],
-    float angles[3]
-)
-{
-    bool helperIncapacitated = IsTreatingAsIncapacitated(client);
-    int target = g_iLedgeRescueTarget[client];
-    if (!IsAliveSurvivor(target)
-        || !IsLedgeHanging(target)
-        || IsControlledByInfected(target))
-    {
-        g_iLedgeRescueTarget[client] = 0;
-        EndIncapUseMask(client, true);
-        return false;
-    }
-
-    int reviveOwner = GetReviveOwner(target);
-    if (reviveOwner > 0 && reviveOwner != client)
-    {
-        g_iLedgeRescueTarget[client] = 0;
-        EndIncapUseMask(client, true);
-        return false;
-    }
-
-    int reviveTarget = GetClientReviveTarget(client);
-    if (reviveTarget == target)
-    {
-        // Keep the interaction held, but let native AI maintain the exact ledge
-        // aim and animation after the rescue has successfully begun.
-        ResetBotMoveCommand(client);
-        if (helperIncapacitated)
-        {
-            BeginIncapUseMask(client);
-        }
-        buttons |= IN_USE;
-        return true;
-    }
-
-    if (reviveTarget > 0)
-    {
-        g_iLedgeRescueTarget[client] = 0;
-        EndIncapUseMask(client, true);
-        return false;
-    }
-
-    // Aim and hold USE throughout the approach. Never command the bot to the
-    // hanging Survivor's exact origin because that point can be past the ledge.
-    // Instead, approach from the cached safe side and stop one hull-width back.
-    AimAtClient(client, target, angles);
-    if (helperIncapacitated)
-    {
-        BeginIncapUseMask(client);
-    }
     buttons |= IN_USE;
+    BeginIncapUseMask(client);
 
-    float approachPosition[3];
-    if (!GetLedgeApproachPosition(target, approachPosition))
-    {
-        g_iLedgeRescueTarget[client] = 0;
-        ResetBotMoveCommand(client);
-        EndIncapUseMask(client, true);
-        return false;
-    }
-
-    if (!IsCloseEnoughToPosition(
-            client,
-            approachPosition,
-            LEDGE_APPROACH_REACHED_DISTANCE
-        ))
-    {
-        CommandBotToPosition(client, approachPosition);
-        return true;
-    }
-
-    ResetBotMoveCommand(client);
-    StopBotMovement(buttons, vel);
     return true;
 }
 
-void UpdateBotTask(int client, bool botIsIncapacitated)
+void StartSafePositionHistoryTimer()
 {
-    float now = GetGameTime();
-    if (now < g_fNextBotThink[client])
-    {
-        return;
-    }
+    StopSafePositionHistoryTimer();
 
-    g_fNextBotThink[client] = now + BOT_THINK_INTERVAL;
-
-    if (g_eBotTask[client] == BotTask_ReviveIncapacitated
-        && WasWatchdogBotRecentlyTeleported(client)
-        && IsValidWatchdogIncapacitatedTarget(g_iBotTarget[client]))
-    {
-        return;
-    }
-
-    int target = 0;
-    BotTaskType task = BotTask_None;
-
-    if (botIsIncapacitated)
-    {
-        // Incapacitated bots first crawl to help other incapacitated bots.
-        target = FindNearestIncapacitatedTarget(client, true);
-
-        // Then they help incapacitated human Survivors.
-        if (target <= 0)
-        {
-            target = FindNearestIncapacitatedTarget(client, false);
-        }
-
-        if (target > 0)
-        {
-            task = BotTask_ReviveIncapacitated;
-        }
-        else
-        {
-            // If nobody else is incapacitated, seek a standing bot rescuer.
-            target = FindNearestStandingTarget(client, true);
-
-            // Finally seek a standing human Survivor.
-            if (target <= 0)
-            {
-                target = FindNearestStandingTarget(client, false);
-            }
-
-            if (target > 0)
-            {
-                task = BotTask_FindStandingRescuer;
-            }
-        }
-    }
-    else
-    {
-        // Standing Survivor bots rescue incapacitated bots first,
-        // then incapacitated human Survivors.
-        target = FindNearestIncapacitatedTarget(client, true);
-        if (target <= 0)
-        {
-            target = FindNearestIncapacitatedTarget(client, false);
-        }
-
-        if (target > 0)
-        {
-            task = BotTask_ReviveIncapacitated;
-        }
-    }
-
-    bool taskChanged = g_iBotTarget[client] != target || g_eBotTask[client] != task;
-    AssignBotTask(client, target, task);
-
-    // Refresh a moving target's destination once per think without issuing
-    // a navigation command every user-command tick.
-    if (!taskChanged
-        && target > 0
-        && g_bBotMoveCommandActive[client]
-        && (task == BotTask_ReviveIncapacitated
-            || task == BotTask_FindStandingRescuer))
-    {
-        CommandBotToTarget(client, target);
-    }
-}
-
-void AssignBotTask(int client, int target, BotTaskType task)
-{
-    if (g_iBotTarget[client] == target && g_eBotTask[client] == task)
-    {
-        return;
-    }
-
-    ResetBotMoveCommand(client);
-
-    g_iBotTarget[client] = target;
-    g_eBotTask[client] = task;
-}
-
-void StartBotTeleportTimer()
-{
-    StopBotTeleportTimer();
-
-    g_hBotTeleportTimer = CreateTimer(
-        BOT_TELEPORT_INTERVAL,
-        Timer_GlobalBotTeleport,
+    g_hSafePositionHistoryTimer = CreateTimer(
+        SAFE_POSITION_HISTORY_INTERVAL,
+        Timer_RecordSafePositions,
         _,
         TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE
     );
 }
 
-void StopBotTeleportTimer()
+void StopSafePositionHistoryTimer()
 {
-    if (g_hBotTeleportTimer != null)
+    if (g_hSafePositionHistoryTimer != null)
     {
-        delete g_hBotTeleportTimer;
-        g_hBotTeleportTimer = null;
+        delete g_hSafePositionHistoryTimer;
+        g_hSafePositionHistoryTimer = null;
     }
 }
 
-public Action Timer_GlobalBotTeleport(Handle timer)
+public Action Timer_RecordSafePositions(Handle timer)
 {
-    UpdateLastSafePositions();
-    RefreshReservedLedgeRescueOrders();
-
-    bool usedBots[MAXPLAYERS + 1];
-
-    // Rescue need priority: dominated -> ledge -> incapacitated.
-    // Within each need: bot victims -> human victims.
-    // Within each victim class: standing helpers -> incapacitated helpers.
-
-    // 1. Standing bot -> dominated bot.
-    TeleportBotsToDominatedTargets(true, false, usedBots);
-
-    // 2. Standing bot -> dominated human Survivor.
-    TeleportBotsToDominatedTargets(false, false, usedBots);
-
-    // 3. Incapacitated bot -> dominated bot.
-    TeleportBotsToDominatedTargets(true, true, usedBots);
-
-    // 4. Incapacitated bot -> dominated human Survivor.
-    TeleportBotsToDominatedTargets(false, true, usedBots);
-
-    // 5-8. Ledge rescue teleport disabled.
-    // The incap mash/self-revive system now handles ledge situations.
-
-    // 10. Standing bot -> incapacitated human Survivor.
-
+    UpdateSafePositionHistory();
     return Plugin_Continue;
 }
 
-bool MaintainDominatedRescueAssignment(int bot)
-{
-    if (bot <= 0
-        || bot > MaxClients
-        || g_eBotTask[bot] != BotTask_RescueDominated)
-    {
-        return false;
-    }
-
-    int target = g_iBotTarget[bot];
-    if (!IsValidWatchdogDominatedTarget(target))
-    {
-        ResetBotTask(bot);
-        return false;
-    }
-
-    // The watchdog only positions the helper. Once there, leave combat entirely
-    // to native bot AI until the Special Infected releases or dies.
-    ResetBotMoveCommand(bot);
-    return true;
-}
-
-void RefreshReservedLedgeRescueOrders()
-{
-    for (int bot = 1; bot <= MaxClients; bot++)
-    {
-        if (!IsBotReservedForLedgeRescue(bot))
-        {
-            continue;
-        }
-
-        int target = g_iLedgeRescueTarget[bot];
-
-        if (GetClientReviveTarget(bot) == target)
-        {
-            ResetBotMoveCommand(bot);
-            continue;
-        }
-
-        float approachPosition[3];
-        if (!GetLedgeApproachPosition(target, approachPosition))
-        {
-            g_iLedgeRescueTarget[bot] = 0;
-            ResetBotMoveCommand(bot);
-            EndIncapUseMask(bot, true);
-            continue;
-        }
-
-        if (IsCloseEnoughToPosition(
-                bot,
-                approachPosition,
-                LEDGE_APPROACH_REACHED_DISTANCE
-            ))
-        {
-            ResetBotMoveCommand(bot);
-            continue;
-        }
-
-        ResetBotMoveCommand(bot);
-        CommandBotToPosition(bot, approachPosition);
-    }
-}
-
-void UpdateLastSafePositions()
+void UpdateSafePositionHistory()
 {
     for (int client = 1; client <= MaxClients; client++)
     {
@@ -1070,55 +868,113 @@ void UpdateLastSafePositions()
             continue;
         }
 
-        GetClientAbsOrigin(client, g_fLastSafePosition[client]);
-        g_bHasLastSafePosition[client] = true;
+        float currentPosition[3];
+        GetClientAbsOrigin(client, currentPosition);
+
+        RecordSafePosition(client, currentPosition);
     }
 }
 
-void TeleportBotsToDominatedTargets(
-    bool targetBots,
-    bool botIncapacitated,
-    bool usedBots[MAXPLAYERS + 1]
-)
+void RecordSafePosition(int client, const float currentPosition[3])
 {
-    for (int target = 1; target <= MaxClients; target++)
+    if (!g_bHasSafePositionA[client])
     {
-        if (!IsValidWatchdogDominatedTarget(target)
-            || IsFakeClient(target) != targetBots)
-        {
-            continue;
-        }
-
-        int bot = FindNearestWatchdogBot(
-            target,
-            botIncapacitated,
-            true,
-            usedBots
-        );
-        if (bot <= 0)
-        {
-            continue;
-        }
-
-        if (TeleportWatchdogBotToSafePosition(
-                bot,
-                target,
-                botIncapacitated,
-                true,
-                BotTask_RescueDominated
-            ))
-        {
-            ReserveWatchdogPair(bot, target, usedBots);
-        }
+        CopyVector(currentPosition, g_fSafePositionA[client]);
+        g_bHasSafePositionA[client] = true;
+        g_bNextSafePositionIsB[client] = true;
+        return;
     }
+
+    float referencePosition[3];
+
+    if (g_bNextSafePositionIsB[client])
+    {
+        // A is the comparison point; only write B after enough movement.
+        referencePosition[0] = g_fSafePositionA[client][0];
+        referencePosition[1] = g_fSafePositionA[client][1];
+        referencePosition[2] = g_fSafePositionA[client][2];
+
+        if (GetVectorDistance(currentPosition, referencePosition)
+            < SAFE_POSITION_MIN_DISTANCE)
+        {
+            return;
+        }
+
+        CopyVector(currentPosition, g_fSafePositionB[client]);
+        g_bHasSafePositionB[client] = true;
+        g_bNextSafePositionIsB[client] = false;
+        return;
+    }
+
+    // B is the comparison point; only write A after enough movement.
+    if (!g_bHasSafePositionB[client])
+    {
+        g_bNextSafePositionIsB[client] = true;
+        return;
+    }
+
+    referencePosition[0] = g_fSafePositionB[client][0];
+    referencePosition[1] = g_fSafePositionB[client][1];
+    referencePosition[2] = g_fSafePositionB[client][2];
+
+    if (GetVectorDistance(currentPosition, referencePosition)
+        < SAFE_POSITION_MIN_DISTANCE)
+    {
+        return;
+    }
+
+    CopyVector(currentPosition, g_fSafePositionA[client]);
+    g_bHasSafePositionA[client] = true;
+    g_bNextSafePositionIsB[client] = true;
 }
 
-int FindNearestWatchdogBot(
-    int target,
-    bool incapacitated,
-    bool dominationPriority,
-    const bool usedBots[MAXPLAYERS + 1]
-)
+void CopyVector(const float source[3], float destination[3])
+{
+    destination[0] = source[0];
+    destination[1] = source[1];
+    destination[2] = source[2];
+}
+
+void TeleportEligibleBotToIncapacitatedHuman(int target)
+{
+    if (!IsValidHumanIncapacitatedTarget(target))
+    {
+        return;
+    }
+
+    float destination[3];
+    if (!GetBestHistoricalTeleportPosition(target, destination))
+    {
+        return;
+    }
+
+    int bot = FindNearestEligibleTeleportBot(target);
+    if (bot <= 0)
+    {
+        return;
+    }
+
+    // Revalidate both ends immediately before the single teleport action.
+    if (!IsValidHumanIncapacitatedTarget(target)
+        || !IsAvailableTeleportBot(bot, target))
+    {
+        return;
+    }
+
+    TeleportEntity(bot, destination, NULL_VECTOR, NULL_VECTOR);
+}
+
+bool IsValidHumanIncapacitatedTarget(int target)
+{
+    return IsAliveSurvivor(target)
+        && !IsFakeClient(target)
+        && GetClientBooleanPreference(target, INCAP_BOT_RESCUE_PREFERENCE_KEY)
+        && IsIncapacitatedSurvivor(target)
+        && !IsLedgeHanging(target)
+        && !IsBlackWhiteSurvivor(target);
+}
+
+int FindNearestEligibleTeleportBot(int target)
 {
     int bestBot = 0;
     float bestDistance = 99999999.0;
@@ -1128,22 +984,15 @@ int FindNearestWatchdogBot(
 
     for (int bot = 1; bot <= MaxClients; bot++)
     {
-        if (bot == target
-            || usedBots[bot]
-            || !IsAvailableWatchdogBot(
-                bot,
-                incapacitated,
-                target,
-                dominationPriority
-            ))
+        if (!IsAvailableTeleportBot(bot, target))
         {
             continue;
         }
 
         float botOrigin[3];
         GetClientAbsOrigin(bot, botOrigin);
-        float distance = GetVectorDistance(botOrigin, targetOrigin);
 
+        float distance = GetVectorDistance(botOrigin, targetOrigin);
         if (distance < bestDistance)
         {
             bestDistance = distance;
@@ -1154,526 +1003,150 @@ int FindNearestWatchdogBot(
     return bestBot;
 }
 
-bool IsAvailableWatchdogBot(
-    int bot,
-    bool incapacitated,
-    int target,
-    bool dominationPriority
-)
+bool IsAvailableTeleportBot(int bot, int target)
 {
     if (!IsAliveSurvivorBot(bot)
-        || IsTreatingAsIncapacitated(bot) != incapacitated
+        || bot == target
         || IsLedgeHanging(bot)
-        || IsControlledByInfected(bot))
+        || IsControlledByInfected(bot)
+        || IsBeingRevived(bot)
+        || GetClientReviveTarget(bot) > 0
+        || g_iRevivePartner[bot] > 0
+        || g_bIncapUseMaskActive[bot]
+        || g_bIncapSelfReviveTriggered[bot]
+        || g_bLedgeSelfReviveTriggered[bot]
+        || (IsIncapacitatedSurvivor(bot) && IsBlackWhiteSurvivor(bot)))
     {
         return false;
     }
 
-    // A helper already near the victim has been given enough positioning help.
-    // Let native AI work instead of repeatedly snapping it around the target.
+    // Do not teleport a bot that is already close enough to the victim.
     if (IsCloseEnough(bot, target, BOT_TELEPORT_CLOSE_DISTANCE))
     {
         return false;
     }
 
-    if (dominationPriority)
+    return true;
+}
+
+bool GetBestHistoricalTeleportPosition(int target, float destination[3])
+{
+    if (!IsValidHumanIncapacitatedTarget(target))
     {
-        // Dominated Survivors override every revive commitment. A standing or
-        // incapacitated bot may be pulled out of an active revive immediately.
-        // Once a bot has been sent to a still-dominated victim, leave that bot
-        // there and recruit a different available bot on later watchdog passes.
-        if (g_eBotTask[bot] == BotTask_RescueDominated
-            && IsValidWatchdogDominatedTarget(g_iBotTarget[bot]))
+        return false;
+    }
+
+    float currentOrigin[3];
+    GetClientAbsOrigin(target, currentOrigin);
+
+    float bestDistance = -1.0;
+    bool found = false;
+
+    // Choose the historical position with the greatest full 3D separation
+    // from the victim, provided it clears the minimum-distance threshold.
+    if (g_bHasSafePositionA[target])
+    {
+        float distanceA = GetVectorDistance(
+            currentOrigin,
+            g_fSafePositionA[target]
+        );
+
+        if (distanceA >= SAFE_POSITION_MIN_DISTANCE
+            && distanceA > bestDistance)
         {
-            return false;
+            bestDistance = distanceA;
+            CopyVector(g_fSafePositionA[target], destination);
+            found = true;
+        }
+    }
+
+    if (g_bHasSafePositionB[target])
+    {
+        float distanceB = GetVectorDistance(
+            currentOrigin,
+            g_fSafePositionB[target]
+        );
+
+        if (distanceB >= SAFE_POSITION_MIN_DISTANCE
+            && distanceB > bestDistance)
+        {
+            bestDistance = distanceB;
+            CopyVector(g_fSafePositionB[target], destination);
+            found = true;
+        }
+    }
+
+    if (!found)
+    {
+        return false;
+    }
+
+    // Lift the saved origin slightly to avoid spawning the bot inside the floor.
+    destination[2] += 5.0;
+    return true;
+}
+
+int FindNearbyIncapacitatedHuman(int bot, float maxDistance)
+{
+    int bestTarget = 0;
+    float bestDistance = maxDistance;
+
+    float botOrigin[3];
+    GetClientAbsOrigin(bot, botOrigin);
+
+    for (int target = 1; target <= MaxClients; target++)
+    {
+        if (!IsValidNearbyIncapacitatedHuman(bot, target))
+        {
+            continue;
         }
 
-        return true;
+        float targetOrigin[3];
+        GetClientAbsOrigin(target, targetOrigin);
+
+        float distance = GetVectorDistance(botOrigin, targetOrigin);
+        if (distance <= bestDistance)
+        {
+            bestDistance = distance;
+            bestTarget = target;
+        }
     }
 
-    if (IsBotReservedForLedgeRescue(bot)
-        || WasWatchdogBotRecentlyTeleported(bot)
-        || IsIncapWatchdogTeleportBlocked(bot, target)
-        || g_bIncapUseMaskActive[bot]
-        || IsReviveProtected(bot))
-    {
-        return false;
-    }
-
-    return true;
+    return bestTarget;
 }
 
-bool IsIncapWatchdogTeleportBlocked(int bot, int target)
+bool IsValidNearbyIncapacitatedHuman(int bot, int target)
 {
-    if (bot <= 0 || bot > MaxClients
-        || target <= 0 || target > MaxClients)
-    {
-        return false;
-    }
-
-    return GetGameTime()
-        < g_fIncapWatchdogTeleportBlockedUntil[bot][target];
-}
-
-void ClearIncapWatchdogRescueStateForTarget(int target)
-{
-    if (target <= 0 || target > MaxClients)
-    {
-        return;
-    }
-
-    for (int bot = 1; bot <= MaxClients; bot++)
-    {
-        g_fIncapWatchdogTeleportBlockedUntil[bot][target] = 0.0;
-        g_iIncapWatchdogTeleportAttempts[bot][target] = 0;
-    }
-}
-
-void ClearIncapWatchdogRescueStateForClient(int client)
-{
-    if (client <= 0 || client > MaxClients)
-    {
-        return;
-    }
-
-    for (int other = 1; other <= MaxClients; other++)
-    {
-        g_fIncapWatchdogTeleportBlockedUntil[client][other] = 0.0;
-        g_iIncapWatchdogTeleportAttempts[client][other] = 0;
-
-        g_fIncapWatchdogTeleportBlockedUntil[other][client] = 0.0;
-        g_iIncapWatchdogTeleportAttempts[other][client] = 0;
-    }
-}
-
-bool WasWatchdogBotRecentlyTeleported(int bot)
-{
-    if (bot <= 0 || bot > MaxClients || g_fLastWatchdogTeleportAt[bot] <= 0.0)
-    {
-        return false;
-    }
-
-    return GetGameTime() - g_fLastWatchdogTeleportAt[bot]
-        < BOT_TELEPORT_RECENT_SECONDS;
-}
-
-bool TeleportWatchdogBotToSafePosition(
-    int bot,
-    int target,
-    bool botIncapacitated,
-    bool dominationPriority,
-    BotTaskType task
-)
-{
-    bool targetValid = dominationPriority
-        ? IsValidWatchdogDominatedTarget(target)
-        : IsValidWatchdogIncapacitatedTarget(target);
-
-    if (!targetValid
-        || !IsAvailableWatchdogBot(
-            bot,
-            botIncapacitated,
-            target,
-            dominationPriority
-        ))
-    {
-        return false;
-    }
-
-    float destination[3];
-    if (!GetWatchdogSafeDestination(target, destination))
-    {
-        return false;
-    }
-
-    // A dominated rescue may preempt a ledge/revive assignment. Normal incap
-    // rescues still respect those commitments in IsAvailableWatchdogBot().
-    g_iLedgeRescueTarget[bot] = 0;
-    ResetBotTask(bot);
-    EndIncapUseMask(bot, true);
-
-    targetValid = dominationPriority
-        ? IsValidWatchdogDominatedTarget(target)
-        : IsValidWatchdogIncapacitatedTarget(target);
-
-    if (!targetValid
-        || !IsAvailableWatchdogBot(
-            bot,
-            botIncapacitated,
-            target,
-            dominationPriority
-        ))
-    {
-        return false;
-    }
-
-    TeleportEntity(bot, destination, NULL_VECTOR, NULL_VECTOR);
-
-    float now = GetGameTime();
-    g_fLastWatchdogTeleportAt[bot] = now;
-
-    if (!dominationPriority && task == BotTask_ReviveIncapacitated)
-    {
-        // Escalate retries for this exact bot/target rescue: 5 seconds after
-        // the first teleport, 10 after the second, 15 after the third, etc.
-        // The pair is reset only when this incapacitation/rescue is resolved.
-        g_iIncapWatchdogTeleportAttempts[bot][target]++;
-
-        float cooldown = BOT_INCAP_TELEPORT_COOLDOWN_STEP_SECONDS
-            * float(g_iIncapWatchdogTeleportAttempts[bot][target]);
-
-        g_fIncapWatchdogTeleportBlockedUntil[bot][target] = now + cooldown;
-    }
-
-    AssignBotTask(bot, target, task);
-    g_fNextBotThink[bot] = 0.0;
-    return true;
-}
-
-bool GetWatchdogSafeDestination(int target, float destination[3])
-{
-    if (!IsAliveSurvivor(target) || !g_bHasLastSafePosition[target])
-    {
-        return false;
-    }
-
-    destination[0] = g_fLastSafePosition[target][0];
-    destination[1] = g_fLastSafePosition[target][1];
-    destination[2] = g_fLastSafePosition[target][2] + 5.0;
-    return true;
-}
-
-bool GetLedgeApproachPosition(int target, float destination[3])
-{
-    if (!IsAliveSurvivor(target) || !g_bHasLastSafePosition[target])
-    {
-        return false;
-    }
-
-    float targetOrigin[3];
-    GetClientAbsOrigin(target, targetOrigin);
-
-    float deltaX = g_fLastSafePosition[target][0] - targetOrigin[0];
-    float deltaY = g_fLastSafePosition[target][1] - targetOrigin[1];
-    float horizontalDistance = SquareRoot(
-        (deltaX * deltaX) + (deltaY * deltaY)
-    );
-
-    if (horizontalDistance > LEDGE_APPROACH_STANDOFF)
-    {
-        float scale = LEDGE_APPROACH_STANDOFF / horizontalDistance;
-        destination[0] = targetOrigin[0] + (deltaX * scale);
-        destination[1] = targetOrigin[1] + (deltaY * scale);
-    }
-    else
-    {
-        destination[0] = g_fLastSafePosition[target][0];
-        destination[1] = g_fLastSafePosition[target][1];
-    }
-
-    destination[2] = g_fLastSafePosition[target][2] + 5.0;
-    return true;
-}
-
-bool IsValidWatchdogDominatedTarget(int target)
-{
-    return IsAliveSurvivor(target)
-        && g_bHasLastSafePosition[target]
-        && IsControlledByInfected(target);
-}
-
-bool IsValidWatchdogIncapacitatedTarget(int target)
-{
-    return IsTreatingAsIncapacitated(target)
-        && !IsLedgeHanging(target)
-        && !IsControlledByInfected(target)
-        && g_bHasLastSafePosition[target]
-        && !IsReviveProtected(target);
-}
-
-bool IsBotReservedForLedgeRescue(int bot)
-{
-    if (bot <= 0 || bot > MaxClients)
-    {
-        return false;
-    }
-
-    int target = g_iLedgeRescueTarget[bot];
-    if (target <= 0)
-    {
-        return false;
-    }
-
     if (!IsAliveSurvivorBot(bot)
-        || IsLedgeHanging(bot)
-        || IsControlledByInfected(bot)
-        || IsBeingRevived(bot)
         || !IsAliveSurvivor(target)
-        || !IsLedgeHanging(target)
+        || IsFakeClient(target)
+        || !IsIncapacitatedSurvivor(target)
+        || !GetClientBooleanPreference(target, INCAP_BOT_PREFERENCE_KEY)
+        || IsBlackWhiteSurvivor(target)
+        || IsLedgeHanging(target)
         || IsControlledByInfected(target))
     {
-        g_iLedgeRescueTarget[bot] = 0;
-        EndIncapUseMask(bot, true);
         return false;
     }
 
     int reviveOwner = GetReviveOwner(target);
     if (reviveOwner > 0 && reviveOwner != bot)
     {
-        g_iLedgeRescueTarget[bot] = 0;
-        EndIncapUseMask(bot, true);
         return false;
     }
 
-    int reviveTarget = GetClientReviveTarget(bot);
-    if (reviveTarget > 0 && reviveTarget != target)
-    {
-        g_iLedgeRescueTarget[bot] = 0;
-        EndIncapUseMask(bot, true);
-        return false;
-    }
-
-    int revivePartner = g_iRevivePartner[bot];
-    if (revivePartner > 0
-        && revivePartner != target
-        && GetGameTime() <= g_fReviveBeginGraceUntil[bot])
-    {
-        g_iLedgeRescueTarget[bot] = 0;
-        EndIncapUseMask(bot, true);
-        return false;
-    }
-
-    return true;
+    return IsCloseEnough(bot, target, BOT_REVIVE_USE_RANGE);
 }
 
-void ReserveWatchdogPair(
-    int bot,
-    int target,
-    bool usedBots[MAXPLAYERS + 1]
-)
+bool IsIncapUseActionActive(int client)
 {
-    usedBots[bot] = true;
-
-    if (IsFakeClient(target))
-    {
-        usedBots[target] = true;
-    }
-}
-
-int FindNearestIncapacitatedTarget(int client, bool botsOnly)
-{
-    int bestTarget = 0;
-    float bestDistance = 99999999.0;
-
-    float clientOrigin[3];
-    GetClientAbsOrigin(client, clientOrigin);
-
-    for (int target = 1; target <= MaxClients; target++)
-    {
-        if (!IsValidIncapacitatedTarget(client, target)
-            || IsFakeClient(target) != botsOnly)
-        {
-            continue;
-        }
-
-        float targetOrigin[3];
-        GetClientAbsOrigin(target, targetOrigin);
-        float distance = GetVectorDistance(clientOrigin, targetOrigin);
-
-        if (distance < bestDistance)
-        {
-            bestDistance = distance;
-            bestTarget = target;
-        }
-    }
-
-    return bestTarget;
-}
-
-int FindNearestStandingTarget(int client, bool botsOnly)
-{
-    int bestTarget = 0;
-    float bestDistance = 99999999.0;
-
-    float clientOrigin[3];
-    GetClientAbsOrigin(client, clientOrigin);
-
-    for (int target = 1; target <= MaxClients; target++)
-    {
-        if (!IsValidStandingTarget(client, target)
-            || IsFakeClient(target) != botsOnly)
-        {
-            continue;
-        }
-
-        float targetOrigin[3];
-        GetClientAbsOrigin(target, targetOrigin);
-        float distance = GetVectorDistance(clientOrigin, targetOrigin);
-
-        if (distance < bestDistance)
-        {
-            bestDistance = distance;
-            bestTarget = target;
-        }
-    }
-
-    return bestTarget;
-}
-
-bool IsValidIncapacitatedTarget(int client, int target)
-{
-    if (target <= 0 || target > MaxClients || target == client)
-    {
-        return false;
-    }
-
-    return IsIncapacitatedSurvivor(target)
-        && !IsLedgeHanging(target)
-        && !IsControlledByInfected(target)
-        && !IsBeingRevived(target);
-}
-
-bool IsValidStandingTarget(int client, int target)
-{
-    if (target <= 0 || target > MaxClients || target == client)
-    {
-        return false;
-    }
-
-    return IsAliveSurvivor(target)
-        && !IsIncapacitatedSurvivor(target)
-        && !g_bIncapUseMaskActive[target]
-        && !IsLedgeHanging(target)
-        && !IsControlledByInfected(target)
-        && GetClientReviveTarget(target) <= 0;
-}
-
-bool CommandBotToTarget(int client, int target)
-{
-    if (target <= 0
-        || target > MaxClients
-        || !IsClientInGame(target))
-    {
-        return false;
-    }
-
-    float targetOrigin[3];
-    GetClientAbsOrigin(target, targetOrigin);
-    return CommandBotToPosition(client, targetOrigin);
-}
-
-bool CommandBotToPosition(int client, float destination[3])
-{
-    if (!IsAliveSurvivorBot(client))
-    {
-        return false;
-    }
-
-    if (g_bBotMoveCommandActive[client])
-    {
-        // CommandABot keeps the original fixed destination. Replace the command
-        // when the desired position moved far enough that the old path is stale.
-        if (GetVectorDistance(
-                g_fBotMoveDestination[client],
-                destination
-            ) < BOT_MOVE_REFRESH_DISTANCE)
-        {
-            return true;
-        }
-
-        L4D2_CommandABot(client, 0, BOT_CMD_RESET);
-        g_bBotMoveCommandActive[client] = false;
-    }
-
-    // Left4DHooks executes BOT_CMD_MOVE through VScript, but the native
-    // returns false even after issuing the command. Track it locally so the
-    // command is not restarted every user-command frame.
-    L4D2_CommandABot(
-        client,
-        0,
-        BOT_CMD_MOVE,
-        destination
-    );
-
-    g_bBotMoveCommandActive[client] = true;
-    g_fBotMoveDestination[client][0] = destination[0];
-    g_fBotMoveDestination[client][1] = destination[1];
-    g_fBotMoveDestination[client][2] = destination[2];
-
-    return true;
-}
-
-void ResetBotMoveCommand(int client)
-{
-    if (client <= 0 || client > MaxClients)
-    {
-        return;
-    }
-
-    bool wasActive = g_bBotMoveCommandActive[client];
-    g_bBotMoveCommandActive[client] = false;
-
-    g_fBotMoveDestination[client][0] = 0.0;
-    g_fBotMoveDestination[client][1] = 0.0;
-    g_fBotMoveDestination[client][2] = 0.0;
-
-    if (!wasActive)
-    {
-        return;
-    }
-
-    if (IsClientInGame(client)
-        && IsFakeClient(client)
-        && GetClientTeam(client) == TEAM_SURVIVOR
-        && GetFeatureStatus(FeatureType_Native, "L4D2_CommandABot") == FeatureStatus_Available)
-    {
-        L4D2_CommandABot(client, 0, BOT_CMD_RESET);
-    }
-}
-
-void ResetBotTask(int client)
-{
-    if (client <= 0 || client > MaxClients)
-    {
-        return;
-    }
-
-    ResetBotMoveCommand(client);
-    g_fNextBotThink[client] = 0.0;
-    g_iBotTarget[client] = 0;
-    g_eBotTask[client] = BotTask_None;
-}
-
-void RestartBotTaskTiming(int client)
-{
-    if (!IsAliveSurvivorBot(client))
-    {
-        return;
-    }
-
-    ResetBotTask(client);
-    g_fNextBotThink[client] = 0.0;
-}
-
-void ClearBotTasksTargetingClient(int target)
-{
-    if (target <= 0 || target > MaxClients)
-    {
-        return;
-    }
-
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (g_iBotTarget[client] == target)
-        {
-            AssignBotTask(client, 0, BotTask_None);
-        }
-    }
+    return GetClientReviveTarget(client) > 0
+        || view_as<int>(L4D2_GetPlayerUseAction(client)) != 0;
 }
 
 bool ShouldAllowNormalUse(int client)
 {
-    if (IsBeingRevived(client))
+    if (!IsAliveSurvivor(client) || IsBeingRevived(client))
     {
         return false;
     }
@@ -1711,7 +1184,9 @@ bool IsValidUseTarget(int client, int entity)
 
     if (entity <= MaxClients)
     {
-        return IsClientInGame(entity);
+        return IsAliveSurvivor(entity)
+            && !IsBlackWhiteSurvivor(entity)
+            && (IsIncapacitatedSurvivor(entity) || IsLedgeHanging(entity));
     }
 
     return IsValidEntity(entity);
@@ -1719,16 +1194,17 @@ bool IsValidUseTarget(int client, int entity)
 
 void BeginIncapUseMask(int client)
 {
-    if (!IsAliveSurvivor(client))
+    if (!IsAliveSurvivor(client) || g_bIncapUseMaskActive[client])
     {
         return;
     }
 
     g_bIncapUseMaskActive[client] = true;
+    g_fIncapUseMaskStartedAt[client] = GetGameTime();
     SetIncapProp(client, false);
 }
 
-void EndIncapUseMask(int client, bool restore)
+void EndIncapUseMask(int client, bool restore, bool applyCooldown)
 {
     if (client <= 0 || client > MaxClients || !g_bIncapUseMaskActive[client])
     {
@@ -1736,10 +1212,18 @@ void EndIncapUseMask(int client, bool restore)
     }
 
     g_bIncapUseMaskActive[client] = false;
+    g_fIncapUseMaskStartedAt[client] = 0.0;
 
     if (restore && IsAliveSurvivor(client))
     {
         SetIncapProp(client, true);
+
+        if (applyCooldown && !IsFakeClient(client))
+        {
+            g_fIncapUseCooldownUntil[client] =
+                GetGameTime() + INCAP_USE_COOLDOWN_SECONDS;
+            g_bIncapUseRequiresRelease[client] = true;
+        }
     }
 }
 
@@ -1754,59 +1238,6 @@ void SetIncapProp(int client, bool incapacitated)
     }
 }
 
-public Action OnSurvivorTakeDamage(
-    int victim,
-    int &attacker,
-    int &inflictor,
-    float &damage,
-    int &damagetype,
-    int &weapon,
-    float damageForce[3],
-    float damagePosition[3],
-    int damagecustom
-)
-{
-    if (damage <= 0.0
-        || !IsAliveSurvivor(victim)
-        || !IsReviveProtected(victim))
-    {
-        return Plugin_Continue;
-    }
-
-    damage = 0.0;
-    return Plugin_Handled;
-}
-
-bool IsReviveProtected(int client)
-{
-    // Only protect a real human survivor who is the revive target.
-    // The reviver is never protected.
-    if (!IsClientInGame(client)
-        || IsFakeClient(client))
-    {
-        return false;
-    }
-
-    int partner = g_iRevivePartner[client];
-
-    if (partner <= 0
-        || partner > MaxClients
-        || !IsClientInGame(partner)
-        || !IsFakeClient(partner))
-    {
-        // This also prevents protecting the reviver or bot targets.
-        return false;
-    }
-
-    // The protected player must be the incapacitated subject of a real player revive.
-    if (GetGameTime() > g_fReviveBeginGraceUntil[client])
-    {
-        return false;
-    }
-
-    return true;
-}
-
 void SetRevivePair(int reviver, int subject)
 {
     if (!IsAliveSurvivor(reviver) || !IsAliveSurvivor(subject))
@@ -1814,26 +1245,25 @@ void SetRevivePair(int reviver, int subject)
         return;
     }
 
-    float graceUntil = GetGameTime() + REVIVE_BEGIN_GRACE;
+    ClearRevivePairForClient(reviver);
+    ClearRevivePairForClient(subject);
 
     g_iRevivePartner[reviver] = subject;
     g_iRevivePartner[subject] = reviver;
-    g_fReviveBeginGraceUntil[reviver] = graceUntil;
-    g_fReviveBeginGraceUntil[subject] = graceUntil;
 }
 
 void ClearRevivePair(int reviver, int subject)
 {
-    if (reviver > 0 && reviver <= MaxClients)
+    if (reviver > 0 && reviver <= MaxClients
+        && g_iRevivePartner[reviver] == subject)
     {
         g_iRevivePartner[reviver] = 0;
-        g_fReviveBeginGraceUntil[reviver] = 0.0;
     }
 
-    if (subject > 0 && subject <= MaxClients)
+    if (subject > 0 && subject <= MaxClients
+        && g_iRevivePartner[subject] == reviver)
     {
         g_iRevivePartner[subject] = 0;
-        g_fReviveBeginGraceUntil[subject] = 0.0;
     }
 }
 
@@ -1845,18 +1275,16 @@ void ClearRevivePairForClient(int client)
     }
 
     int partner = g_iRevivePartner[client];
-
     g_iRevivePartner[client] = 0;
-    g_fReviveBeginGraceUntil[client] = 0.0;
 
     if (partner > 0
         && partner <= MaxClients
         && g_iRevivePartner[partner] == client)
     {
         g_iRevivePartner[partner] = 0;
-        g_fReviveBeginGraceUntil[partner] = 0.0;
     }
 }
+
 void TransferSafePositionState(int source, int destination)
 {
     if (source <= 0
@@ -1867,10 +1295,12 @@ void TransferSafePositionState(int source, int destination)
         return;
     }
 
-    g_bHasLastSafePosition[destination] = g_bHasLastSafePosition[source];
-    g_fLastSafePosition[destination][0] = g_fLastSafePosition[source][0];
-    g_fLastSafePosition[destination][1] = g_fLastSafePosition[source][1];
-    g_fLastSafePosition[destination][2] = g_fLastSafePosition[source][2];
+    g_bHasSafePositionA[destination] = g_bHasSafePositionA[source];
+    g_bHasSafePositionB[destination] = g_bHasSafePositionB[source];
+    g_bNextSafePositionIsB[destination] = g_bNextSafePositionIsB[source];
+
+    CopyVector(g_fSafePositionA[source], g_fSafePositionA[destination]);
+    CopyVector(g_fSafePositionB[source], g_fSafePositionB[destination]);
 
     ClearSafePositionState(source);
 }
@@ -1882,19 +1312,17 @@ void ClearSafePositionState(int client)
         return;
     }
 
-    g_bHasLastSafePosition[client] = false;
-    g_fLastSafePosition[client][0] = 0.0;
-    g_fLastSafePosition[client][1] = 0.0;
-    g_fLastSafePosition[client][2] = 0.0;
-    g_iLedgeRescueTarget[client] = 0;
+    g_bHasSafePositionA[client] = false;
+    g_bHasSafePositionB[client] = false;
+    g_bNextSafePositionIsB[client] = false;
 
-    for (int bot = 1; bot <= MaxClients; bot++)
-    {
-        if (g_iLedgeRescueTarget[bot] == client)
-        {
-            g_iLedgeRescueTarget[bot] = 0;
-        }
-    }
+    g_fSafePositionA[client][0] = 0.0;
+    g_fSafePositionA[client][1] = 0.0;
+    g_fSafePositionA[client][2] = 0.0;
+
+    g_fSafePositionB[client][0] = 0.0;
+    g_fSafePositionB[client][1] = 0.0;
+    g_fSafePositionB[client][2] = 0.0;
 }
 
 void AimAtClient(int client, int target, float angles[3])
@@ -1915,24 +1343,10 @@ void StopBotMovement(int &buttons, float vel[3])
     buttons &= ~IN_BACK;
     buttons &= ~IN_MOVELEFT;
     buttons &= ~IN_MOVERIGHT;
+    buttons &= ~IN_JUMP;
+
     vel[0] = 0.0;
     vel[1] = 0.0;
-}
-
-bool IsCloseEnoughToPosition(
-    int client,
-    const float position[3],
-    float distance
-)
-{
-    if (!IsAliveSurvivor(client))
-    {
-        return false;
-    }
-
-    float clientOrigin[3];
-    GetClientAbsOrigin(client, clientOrigin);
-    return GetVectorDistance(clientOrigin, position) <= distance;
 }
 
 bool IsCloseEnough(int client, int target, float distance)
@@ -1950,7 +1364,6 @@ bool IsCloseEnough(int client, int target, float distance)
 
     return GetVectorDistance(clientOrigin, targetOrigin) <= distance;
 }
-
 
 int GetClientReviveTarget(int client)
 {
@@ -1992,6 +1405,46 @@ bool IsIncapacitatedSurvivor(int client)
     return IsAliveSurvivor(client)
         && HasEntProp(client, Prop_Send, "m_isIncapacitated")
         && GetEntProp(client, Prop_Send, "m_isIncapacitated", 1) != 0;
+}
+
+bool AreAllLivingSurvivorsDown()
+{
+    bool foundLivingSurvivor = false;
+
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!IsAliveSurvivor(client))
+        {
+            continue;
+        }
+
+        foundLivingSurvivor = true;
+
+        // Ground-incapacitated, masked-use and ledge-hanging Survivors count as down.
+        // A standing, pinned, or otherwise mobile Survivor prevents bot
+        // self-revive.
+        if (!IsTreatingAsIncapacitated(client) && !IsLedgeHanging(client))
+        {
+            return false;
+        }
+    }
+
+    return foundLivingSurvivor;
+}
+
+
+void UpdateAllLivingSurvivorsDownTimer()
+{
+    if (!AreAllLivingSurvivorsDown())
+    {
+        g_fAllLivingSurvivorsDownStartedAt = 0.0;
+        return;
+    }
+
+    if (g_fAllLivingSurvivorsDownStartedAt <= 0.0)
+    {
+        g_fAllLivingSurvivorsDownStartedAt = GetGameTime();
+    }
 }
 
 bool IsAliveSurvivorBot(int client)
@@ -2111,6 +1564,7 @@ void ResetLedgeSelfReviveState(int client)
     g_iLedgeJumpPresses[client] = 0;
     g_bLedgeJumpHeld[client] = false;
     g_bLedgeSelfReviveTriggered[client] = false;
+    g_bLedgeSelfReviveMashEnabled[client] = false;
     g_fNextLedgeDecayAt[client] = 0.0;
 }
 
@@ -2129,6 +1583,8 @@ void TransferLedgeSelfReviveState(int fromClient, int toClient)
     g_bLedgeJumpHeld[toClient] = false;
     g_bLedgeSelfReviveTriggered[toClient] =
         g_bLedgeSelfReviveTriggered[fromClient];
+    g_bLedgeSelfReviveMashEnabled[toClient] =
+        g_bLedgeSelfReviveMashEnabled[fromClient];
     g_fNextLedgeDecayAt[toClient] = g_fNextLedgeDecayAt[fromClient];
 
     ResetLedgeSelfReviveState(fromClient);
@@ -2168,17 +1624,24 @@ void ProcessLedgeSelfRevive(int client, int buttons)
 
     if (IsFakeClient(client))
     {
-        if (IsBlackWhiteSurvivor(client))
+        if (IsBlackWhiteSurvivor(client)
+            || !AreAllLivingSurvivorsDown()
+            || g_fAllLivingSurvivorsDownStartedAt <= 0.0)
         {
             return;
         }
 
-        if ((GetGameTime() - g_fLedgeGrabStartedAt[client])
+        if ((GetGameTime() - g_fAllLivingSurvivorsDownStartedAt)
             >= LEDGE_BOT_SELF_REVIVE_SECONDS)
         {
             PerformLedgeSelfRevive(client);
         }
 
+        return;
+    }
+
+    if (!GetClientBooleanPreference(client, INCAP_AUTO_REVIVE_PREFERENCE_KEY))
+    {
         return;
     }
 
@@ -2189,10 +1652,6 @@ void ProcessLedgeSelfRevive(int client, int buttons)
     if (jumpDown && !g_bLedgeJumpHeld[client] && g_bLedgeSelfReviveMashEnabled[client])
     {
         g_iLedgeJumpPresses[client]++;
-        if (g_iLedgeJumpPresses[client] >= 3)
-        {
-                }
-
         if (g_iLedgeJumpPresses[client] >= LEDGE_HUMAN_JUMP_PRESSES)
         {
             PerformLedgeSelfRevive(client);
@@ -2220,7 +1679,7 @@ void ApplyLedgeJumpDecay(int client)
     bool changed = false;
 
     /*
-     * Drain one stored jump every 0.20 seconds. Use a loop so server hitching
+     * Drain one stored jump every 0.30 seconds. Use a loop so server hitching
      * cannot let a player preserve progress that should already have decayed.
      */
     while (now >= g_fNextLedgeDecayAt[client])
@@ -2239,7 +1698,6 @@ void ApplyLedgeJumpDecay(int client)
         PrintLedgeSelfReviveProgress(client);
     }
 }
-
 
 void PerformLedgeSelfRevive(int client)
 {
@@ -2265,21 +1723,21 @@ void PrintLedgeSelfReviveProgress(int client)
     if (client <= 0
         || client > MaxClients
         || !IsClientInGame(client)
-        || IsFakeClient(client))
+        || IsFakeClient(client)
+        || !GetClientBooleanPreference(client, INCAP_AUTO_REVIVE_PREFERENCE_KEY))
     {
         return;
     }
 
-    RbsIncapLanguage language = GetRbsIncapLanguage(client);
-
     PrintHintText(
         client,
-        g_sLedgeSelfReviveProgress[language],
+        "%T",
+        "Incap_SelfReviveProgress",
+        client,
         g_iLedgeJumpPresses[client],
         LEDGE_HUMAN_JUMP_PRESSES
     );
 }
-
 
 bool IsSurvivorDominated(int client)
 {
@@ -2307,7 +1765,7 @@ void BeginIncapSelfReviveState(int client)
     }
 
     // Dominated survivors cannot enter the self-revive mash system.
-    if (IsSurvivorDominated(client))
+    if (IsSurvivorDominated(client) || IsBlackWhiteSurvivor(client))
     {
         ResetIncapSelfReviveState(client);
         return;
@@ -2318,6 +1776,7 @@ void BeginIncapSelfReviveState(int client)
     g_bIncapJumpHeld[client] = false;
     g_bIncapSelfReviveTriggered[client] = false;
     g_bIncapSelfReviveMashEnabled[client] = false;
+    g_bIncapPromptsShown[client] = false;
     g_fNextIncapDecayAt[client] = GetGameTime() + INCAP_HUMAN_DECAY_INTERVAL;
 }
 
@@ -2333,9 +1792,9 @@ void ResetIncapSelfReviveState(int client)
     g_bIncapJumpHeld[client] = false;
     g_bIncapSelfReviveTriggered[client] = false;
     g_bIncapSelfReviveMashEnabled[client] = false;
+    g_bIncapPromptsShown[client] = false;
     g_fNextIncapDecayAt[client] = 0.0;
 }
-
 
 void ApplySelfReviveBlackWhite(int client)
 {
@@ -2384,8 +1843,14 @@ bool IsBlackWhiteSurvivor(int client)
 
 void ProcessIncapSelfRevive(int client, int buttons)
 {
-    if (!IsIncapacitatedSurvivor(client)
+    if (!IsTreatingAsIncapacitated(client)
         || g_bIncapSelfReviveTriggered[client])
+    {
+        return;
+    }
+
+    // A Survivor already on black-and-white cannot survive another incap.
+    if (IsBlackWhiteSurvivor(client))
     {
         return;
     }
@@ -2401,20 +1866,67 @@ void ProcessIncapSelfRevive(int client, int buttons)
 
     if (IsFakeClient(client))
     {
-        if (IsBlackWhiteSurvivor(client))
+        // Do not interrupt a bot's active vanilla revive interaction.
+        if (GetClientReviveTarget(client) > 0
+            || IsBeingRevived(client)
+            || view_as<int>(L4D2_GetPlayerUseAction(client)) != 0)
         {
             return;
         }
 
-        if (g_fIncapStartedAt[client] > 0.0
-            && now - g_fIncapStartedAt[client] >= INCAP_BOT_SELF_REVIVE_SECONDS)
+        // Bot self-revive is always enabled, but its shared countdown begins
+        // only when every living Survivor is incapacitated or hanging.
+        if (!AreAllLivingSurvivorsDown()
+            || g_fAllLivingSurvivorsDownStartedAt <= 0.0)
+        {
+            return;
+        }
+
+        if (now - g_fAllLivingSurvivorsDownStartedAt >= INCAP_BOT_SELF_REVIVE_SECONDS)
         {
             g_bIncapSelfReviveTriggered[client] = true;
+            EndIncapUseMask(client, true, false);
             ApplySelfReviveBlackWhite(client);
             L4D_ReviveSurvivor(client);
         }
 
         return;
+    }
+
+    // Human self-revive is controlled by the player's TAB preference.
+    if (!GetClientBooleanPreference(client, INCAP_AUTO_REVIVE_PREFERENCE_KEY))
+    {
+        return;
+    }
+
+    // Human mash progress is only processed while the real incap flag is set.
+    // A temporary E-use mask must not count as another self-revive window.
+    if (!IsIncapacitatedSurvivor(client))
+    {
+        return;
+    }
+
+    // A Hunter/Charger/etc. can cause the incap event while still pinning
+    // the survivor. That event may have left all self-revive timers at zero.
+    // Initialize here on the first eligible command after release.
+    if (g_fIncapStartedAt[client] <= 0.0 || g_fNextIncapDecayAt[client] <= 0.0)
+    {
+        BeginIncapSelfReviveState(client);
+        if (g_fIncapStartedAt[client] <= 0.0 || g_fNextIncapDecayAt[client] <= 0.0)
+        {
+            return;
+        }
+        now = GetGameTime();
+    }
+
+    // Keep the short grace period for domination sendprops to settle.
+    // Deliver the prompts once per initialized window, not every command.
+    if (!g_bIncapPromptsShown[client]
+        && now - g_fIncapStartedAt[client] >= INCAP_PROMPT_DELAY)
+    {
+        g_bIncapPromptsShown[client] = true;
+        PrintIncapHelp(client);
+        PrintIncapSelfReviveProgress(client);
     }
 
     if (!g_bIncapSelfReviveMashEnabled[client]
@@ -2436,9 +1948,6 @@ void ProcessIncapSelfRevive(int client, int buttons)
     if (jumpDown && !g_bIncapJumpHeld[client])
     {
         g_iIncapJumpPresses[client]++;
-        if (g_iIncapJumpPresses[client] >= 3)
-        {
-                }
 
         if (g_iIncapJumpPresses[client] >= INCAP_HUMAN_JUMP_PRESSES)
         {
@@ -2479,16 +1988,17 @@ void PrintIncapSelfReviveProgress(int client)
         || !IsIncapacitatedSurvivor(client)
         || IsLedgeHanging(client)
         || IsSurvivorDominated(client)
-        || g_fIncapStartedAt[client] <= 0.0)
+        || g_fIncapStartedAt[client] <= 0.0
+        || !GetClientBooleanPreference(client, INCAP_AUTO_REVIVE_PREFERENCE_KEY))
     {
         return;
     }
 
-    RbsIncapLanguage language = GetRbsIncapLanguage(client);
-
     PrintHintText(
         client,
-        g_sIncapSelfReviveProgress[language],
+        "%T",
+        "Incap_SelfReviveProgress",
+        client,
         g_iIncapJumpPresses[client],
         INCAP_HUMAN_JUMP_PRESSES
     );
@@ -2503,47 +2013,16 @@ void PrintIncapHelp(int client)
         || !IsIncapacitatedSurvivor(client)
         || IsLedgeHanging(client)
         || IsSurvivorDominated(client)
-        || g_fIncapStartedAt[client] <= 0.0)
+        || g_fIncapStartedAt[client] <= 0.0
+        || !GetClientBooleanPreference(client, INCAP_AUTO_REVIVE_PREFERENCE_KEY))
     {
         return;
     }
 
-    RbsIncapLanguage language = GetRbsIncapLanguage(client);
-    CPrintToChat(client, "%s %s", CHAT_PREFIX, g_sIncapHelpMessage[language]);
+    CPrintToChatEx(client, client, "%s %T", CHAT_PREFIX, "Incap_Help", client);
 }
 
-RbsIncapLanguage GetRbsIncapLanguage(int client)
-{
-    if (client <= 0 || client > MaxClients || !IsClientInGame(client) || IsFakeClient(client))
-    {
-        return RbsIncapLanguage_English;
-    }
-
-    int languageId = GetClientLanguage(client);
-    if (languageId < 0 || languageId >= GetLanguageCount())
-    {
-        return RbsIncapLanguage_English;
-    }
-
-    char languageCode[MAX_LANGUAGE_CODE_LENGTH];
-    GetLanguageInfo(languageId, languageCode, sizeof(languageCode));
-
-    if (StrEqual(languageCode, "bp", false)
-        || StrContains(languageCode, "pt", false) == 0)
-    {
-        return RbsIncapLanguage_Portuguese;
-    }
-
-    if (StrEqual(languageCode, "las", false)
-        || StrContains(languageCode, "es", false) == 0)
-    {
-        return RbsIncapLanguage_Spanish;
-    }
-
-    return RbsIncapLanguage_English;
-}
-
-void ResetClientState(int client, bool restoreWeapon)
+void ResetClientState(int client)
 {
     if (client <= 0 || client > MaxClients)
     {
@@ -2551,17 +2030,16 @@ void ResetClientState(int client, bool restoreWeapon)
     }
 
     ClearRevivePairForClient(client);
-    ResetLedgeSelfReviveState(client);
-    ResetBotTask(client);
-    EndIncapUseMask(client, false);
-    ClearSafePositionState(client);
-    g_fLastWatchdogTeleportAt[client] = 0.0;
-    ClearIncapWatchdogRescueStateForClient(client);
+    EndIncapUseMask(client, false, false);
+    g_bBotReviveActive[client] = false;
+    g_bBotReviveEndPending[client] = false;
+    g_iBotReviveTarget[client] = 0;
+    g_fBotReviveCooldownUntil[client] = 0.0;
+    g_fIncapUseCooldownUntil[client] = 0.0;
+    g_bIncapUseRequiresRelease[client] = false;
+    g_fIncapUseMaskStartedAt[client] = 0.0;
 
-    if (restoreWeapon && IsClientInGame(client))
-    {
-    }
-    else
-    {
-    }
+    ResetLedgeSelfReviveState(client);
+    ResetIncapSelfReviveState(client);
+    ClearSafePositionState(client);
 }

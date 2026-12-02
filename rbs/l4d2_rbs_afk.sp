@@ -9,16 +9,36 @@
  * 3. Do not compile the plugin when preparing a source update.
  * 4. Do not add plugin ConVars, including a version ConVar.
  * 5. This plugin supports Left 4 Dead 2 only.
- * 6. !afk, !a, !idle and !away move an active Survivor directly to Spectator using the proven manual-AFK path, mark the human AFK, unlink any temporary idle-bot association, and clear any old takeover countdown state. The engine's real go_away_from_keyboard/automatic idle path remains native when multiple humans are present; if the idling human is the only real human in-game, convert that human to a real Spectator after player_bot_replace so its Survivor bot becomes available to other players.
- * 7. Print a localized death-specific reminder telling a dead human Survivor to use !afk then !join to switch Survivor, and a separate localized Spectator-entry reminder telling Spectators to use !join. A death reminder suppresses the Spectator-entry reminder for 30 seconds so going AFK immediately after death does not duplicate instructions. Never repeat either reminder on a timer. !join and !j may only take over an existing Survivor bot and must never create one. !join never changes the caller to Spectator/AFK first; it may run only from an actual spectator or a human already in native idle state. Active players are told to go AFK first.
- * 8. Localize player-facing AFK and join instructions in English, Spanish and Brazilian Portuguese.
- * 9. sb_all_bot_game follows explicit human AFK state, not team membership: set it to 0 when at least one real human in-game is active, and set it to 1 when real humans are present but all are AFK. !afk/!idle/!away mark that human AFK directly; native go_away_from_keyboard and automatic inactivity are confirmed by player_bot_replace; bot_player_replace and a successful !join mark that human active again. Re-evaluate immediately on those transitions and on connection/map/round state changes so the live value cannot become stale. When the last real human disconnects, explicitly set sb_all_bot_game to 1 and reset the already-running empty-room heartbeat recovery counter; disconnects while other humans remain only refresh normal AFK state. If player_death leaves no alive non-AFK human Survivor, latch sb_all_bot_game to 1 for the rest of that round so surviving bots can keep the game alive; round_start clears only that death latch and then applies the normal AFK state without an artificial off/on toggle. Maintain at most one global repeating 60-second empty-room heartbeat. It runs only when there are no real humans and sb_all_bot_game is already 1; any human presence stops it immediately. Away from the default map it counts the empty heartbeat; after three consecutive empty checks, change to the default map. Empty recovery is a two-stage three-strike sequence. Stage 1: while empty away from the default map, leave sb_all_bot_game unchanged for three consecutive one-minute checks, then change to the default map and reset the strike count. Stage 2: once the default map loads, start a fresh three-check empty streak while leaving sb_all_bot_game unchanged; only after the third default-map empty heartbeat may hibernation begin: first set sv_allow_lobby_connect_only to 1, then set sb_all_bot_game to 0. After that confirmation, stop the heartbeat and allow normal server hibernation. Any real human presence clears the hibernation confirmation, so the next empty period must earn a fresh default-map three-check confirmation. Map transitions recreate the heartbeat cleanly. !unreserve always clears the lobby reservation manually. One global repeating 60-second reservation timer checks sv_hosting_lobby, and only clears the reservation with sv_cookie 0 when exactly four real in-game humans are present and the configured human-player limit is greater than four; a full four-slot server therefore does nothing. Do not automatically re-reserve, and do not manage sv_lobby_cookie or sv_hibernate_when_empty. sv_allow_lobby_connect_only is 1 on map start; once per map, the first real human connection arms a 30-second fallback that sets it to 0, while humans carried across a map transition arm that fallback on their first spawn in the new map; player_left_start_area or the starting checkpoint door opening sets it to 0 immediately; map_transition or finale_vehicle_leaving sets it back to 1; existing empty-room heartbeat handling remains unchanged.
- * 10. Unnamed !join tries the available Survivor bot currently being spectated, then the previous AFK bot if it is still alive, then every available Survivor bot ordered standing -> incapacitated/ledge-hanging -> dead. Keep trying after takeover failures until the list is exhausted.
- * 11. !join Character tries that exact available Survivor model first regardless of alive/dead state. If it is unavailable or takeover fails, use the same unnamed !join order. Earlier failed bots may be retried naturally when they appear again later in that order.
- * 12. Entering manual or native AFK/idle never starts or pre-consumes a return countdown. It only clears stale takeover countdown/request state. The full 3-second countdown begins at the first valid attempt to leave AFK or take over a Survivor: !join/!j, Survivor jointeam, or a native bot takeover request. Show a localized hint and sound at each second (Joining in 3..., Joining in 2..., Joining in 1...), store the takeover request, and execute it automatically when that fresh countdown expires without a final ready hint. Additional takeover attempts while the countdown is already active do not restart it. Invalid/non-takeover !join cases report immediately in chat and do not start the countdown. Native automatic idle itself is left untouched.
+ * 6. !afk, !a, !idle and !away move an active Survivor directly to Spectator using the proven manual-AFK path, mark the human AFK, unlink any temporary idle-bot association, and clear any pending native takeover request. Initialize the spectator camera once after unlinking on manual AFK or an actual lone-native-idle conversion: use chase mode and watch the released living available Survivor bot, otherwise another living available bot (standing before incapacitated), otherwise a living human Survivor. Do not reserve the bot or continuously force the observer target; do not reinitialize an already-unlinked manual AFK camera in the lone-idle timer. The engine's real go_away_from_keyboard/automatic idle path remains native when multiple humans are present; if the idling human is the only real human in-game, convert that human to a real Spectator after player_bot_replace so its Survivor bot becomes available to other players.
+ * 7. Print a localized death-specific reminder telling a dead human Survivor to use !join directly only when at least one living, unreserved Survivor bot is available to that client, and print a separate localized Spectator-entry reminder telling Spectators to use !join. A dead human Survivor may use !join without !afk and may take over only an available, unreserved, living Survivor bot; if a preferred bot is dead/unavailable or takeover fails, continue trying other available living bots. An alive active Survivor may use !join Character directly to switch to that exact available, unreserved Survivor bot without !afk; this path must not fall back to a different character. The active player's current Survivor is released to bot control as part of the switch. A plain !join without a character still requires the active living Survivor to use !afk first. Moving a dead or active Survivor to Spectator is permitted only as part of its direct takeover attempt. A death reminder suppresses the Spectator-entry reminder for 30 seconds. Never repeat either reminder on a timer. !join and !j (including !jn, !jr, !jc, !je, !jb, !jz, !jf and !jl) may only take over an existing Survivor bot and must never create one.
+ * 8. Localize all fixed player-facing text using native SourceMod phrase files in the 12 RBS languages. Use %T with the actual recipient; preserve command names, character identifiers and English server logs.
+ * 9. sb_all_bot_game is controlled exclusively by real-human connection presence, never AFK state, team, life state or loading state: set it to 1 as soon as any non-fake human connects, and keep it at 1 while any real human remains connected (including loading, unassigned, Spectator, dead, native-idle or manually AFK players). AFK transitions, deaths, team changes, round starts and map changes must never turn it off. When the last real human disconnects, set it to 1 and reset the empty-room recovery counter. Maintain at most one global repeating 60-second empty-room heartbeat; it performs recovery work only when no real humans are connected and sb_all_bot_game is already 1. Stage 1: while empty away from the default map, leave sb_all_bot_game unchanged for three consecutive one-minute checks, then change to the default map and reset the strike count. Stage 2: once the default map loads, start a fresh three-check empty streak while leaving sb_all_bot_game unchanged; only after the third default-map empty heartbeat may hibernation begin: first set sv_allow_lobby_connect_only to 1, then set sb_all_bot_game to 0. This final hibernation step is the only plugin path allowed to set sb_all_bot_game to 0. Any real human presence immediately restores sb_all_bot_game to 1, clears the empty recovery count and requires a fresh empty period. Map transitions recreate the heartbeat cleanly. !unreserve always clears the lobby reservation manually. One global repeating 60-second reservation timer checks sv_hosting_lobby, and only clears the reservation with sv_cookie 0 when exactly four real in-game humans are present and the configured human-player limit is greater than four; a full four-slot server therefore does nothing. Do not automatically re-reserve, and do not manage sv_lobby_cookie or sv_hibernate_when_empty. sv_allow_lobby_connect_only is 1 on map start; once per map, the first real human connection arms a 30-second fallback that sets it to 0, while humans carried across a map transition arm that fallback on their first spawn in the new map; player_left_start_area or the starting checkpoint door opening sets it to 0 immediately; map_transition or finale_vehicle_leaving sets it back to 1; existing empty-room heartbeat handling remains unchanged.
+ * 10. For Spectators/native-idle humans, unnamed !join tries the available Survivor bot currently being spectated, then the previous AFK bot if it is still alive, then every available Survivor bot ordered standing -> incapacitated -> dead. For a dead human Survivor, !join uses the observed available bot if alive, then the previous AFK bot if alive, then every available living Survivor bot ordered standing -> incapacitated/ledge-hanging; dead bots are never selected by this dead-player path. For an alive active Survivor using !join Character, only that exact available character bot is attempted; do not take over a different character if the requested bot is unavailable or the takeover fails.
+ * 11. !join Character and !j<character initial> (for example, !jz for Zoey) try that exact available Survivor model first for Spectators/native-idle humans, with the normal fallback order if unavailable or takeover fails. For a dead human Survivor, the requested character is eligible only if that bot is alive and available; otherwise continue to another available living bot. For an alive active Survivor, the requested character must be exact and available; switch directly without !afk, and never fall back to another character.
+ * 12. Valid !join/!j (including compact !j<character initial> aliases) and Survivor jointeam requests execute immediately, without a countdown, hint or sound. Native bot takeover requests use the same selection path on the next game frame to avoid re-entering the native takeover hook; capture the available observed bot (or absence of one) in the native hook and never substitute a later observer target. Entering AFK/idle, completing a takeover or changing maps clears pending native requests. Native automatic idle itself is left untouched.
  * 13. Never teleport Survivor bots or track Survivor positions for teleportation.
+ * 14. Send localized AFK chat through MultiColors C_SayText2 (USERMSG_BLOCKHOOKS). Do not send fixed plugin text to runtime LibreTranslate. Preserve chat/console reply routing.
+ * 15. Require confirmed PData group membership only for direct client-console executions of the registered sm_afk/sm_join aliases. SourceMod chat triggers (! and /) remain available to non-members; deny console execution with localized chat and hint feedback directing the player to !groupcheck.
+ * 16. Keep verbose [RBS AFK TRACE] diagnostics behind the source-level g_bDebug flag, disabled by default; normal operational logs remain unchanged.
  */
 
+// Version 2.24 - Restore the AFK-state setter required by manual/native AFK and join behavior; keep it independent from sb_all_bot_game.
+// Version 2.23 - Keep sb_all_bot_game=1 whenever any real human is connected, regardless of AFK/team/alive/loading state; allow 0 only after the two-stage empty-server hibernation checks.
+// Version 2.20 - Initialize AFK camera in chase mode with living bot then human fallback; avoid resetting an already initialized manual AFK camera in the lone-idle conversion.
+// Version 2.19 - Initialize the manual-AFK observer to the released living Survivor once; preserve subsequent free spectator selection and native observer capture.
+// Version 2.18 - Trace incoming AFK/join commands and sampled player input to diagnose rapid AFK/return cycles; no gameplay changes.
+// Version 2.17 - Gate all verbose AFK traces behind g_bDebug (default false); preserve takeover behavior and normal logs.
+// Version 2.16 - Capture native takeover observer before deferral; never replace it with a next-frame observer. Keep diagnostic traces.
+// Version 2.15 - Diagnostic build: trace AFK replacement, observer/linked bot, candidate order and SDK takeover result; no selection changes.
+// Version 2.14 - Use literal !afk/!join membership phrases; remove command-name substitution and keep hints within 70 characters.
+// Version 2.12 - Shorten membership hints to 70 characters; guard REQUIRE_PLUGIN against redefinition.
+// Version 2.11 - Gate direct console use of AFK/join aliases with RBSPData_IsMember; keep SourceMod chat triggers unrestricted.
+// Version 2.08 - Add compact !j<character initial> aliases for all eight Survivor characters.
+// Version 2.07 - Send the death !join reminder only when a living, unreserved Survivor bot is available.
+// Version 2.06 - Allow alive active Survivors to use !join Character to switch directly to that exact available, unreserved Survivor bot without !afk; plain !join still requires !afk.
+// Version 2.05 - Allow dead human Survivors to use !join directly and take over an available living, unreserved Survivor bot without !afk first.
+// Version 2.04 - Remove the three-second takeover countdown, hint and sound; join immediately, with native takeover deferred only to the next game frame.
+// Version 2.03 - Native 12-language phrase file and hook-bypassing AFK chat; preserve countdown and idle suppression.
 // Version 2.02 - Restore localized hints and sound at every second of the three-second takeover countdown.
 // Version 2.01 - Increase the takeover delay to three seconds; keep teleportation removed.
 // Version 2.00 - Remove all AFK bot teleport and position tracking code; use a single one-second takeover timer with no extra join delay.
@@ -43,18 +63,28 @@
 // standing -> incapacitated/ledge-hanging -> dead and exhausted on takeover failures.
 
 #include <sourcemod>
+#if !defined REQUIRE_PLUGIN
+    #define REQUIRE_PLUGIN
+    #define RBS_AFK_DEFINED_REQUIRE_PLUGIN
+#endif
+#include <l4d2_rbs_pdata>
+#if defined RBS_AFK_DEFINED_REQUIRE_PLUGIN
+    #undef REQUIRE_PLUGIN
+    #undef RBS_AFK_DEFINED_REQUIRE_PLUGIN
+#endif
 #include <sdktools>
 #include <left4dhooks>
+#include <multicolors>
 
-#define PLUGIN_VERSION "2.02"
+#define PLUGIN_VERSION "2.24"
+#define AFK_CHAT_PREFIX "\x05[RBS AFK] \x01"
 
 #define TEAM_SPECTATOR 1
 #define TEAM_SURVIVOR 2
+#define AFK_OBSERVER_MODE_CHASE 5
 
 #define IDLE_CHAT_TOKEN "#L4D_idle_spectator"
-#define AFK_RETURN_LOCK_SOUND "buttons/blip1.wav"
 
-#define AFK_RETURN_LOCK_SECONDS 3.0
 #define DEATH_SPECTATOR_REMINDER_COOLDOWN 30.0
 #define MANUAL_AFK_UNLINK_INTERVAL 0.10
 #define MANUAL_AFK_UNLINK_WINDOW 2.0
@@ -67,14 +97,6 @@
 #define DEFAULT_EMPTY_MAP "c2m1_highway"
 #define LOBBY_UNRESERVE_CHECK_INTERVAL 60.0
 #define FIRST_HUMAN_LOBBY_UNLOCK_DELAY 30.0
-
-enum RbsLanguage
-{
-    RbsLanguage_English = 0,
-    RbsLanguage_Spanish,
-    RbsLanguage_Portuguese,
-    RbsLanguage_Count
-};
 
 enum JoinBotState
 {
@@ -92,6 +114,16 @@ public Plugin myinfo =
     url = ""
 };
 
+// Source-level diagnostic switch; no plugin ConVar.
+bool g_bDebug = false;
+
+// Diagnostic-only input samples, captured before engine command processing.
+#define AFK_TRACE_INPUT_MASK (IN_ATTACK | IN_ATTACK2 | IN_USE | IN_JUMP)
+int g_iTraceButtons[MAXPLAYERS + 1];
+int g_iTraceCmdNum[MAXPLAYERS + 1];
+float g_fTraceInputTime[MAXPLAYERS + 1];
+bool g_bTraceInputSeen[MAXPLAYERS + 1];
+
 ConVar g_hAllBotGame = null;
 ConVar g_hMpGamemode = null;
 ConVar g_hHostingLobby = null;
@@ -105,80 +137,18 @@ Handle g_hFirstHumanLobbyUnlockTimer = null;
 bool g_bFirstHumanLobbyUnlockStarted = false;
 
 bool g_bHadAllBotGame = false;
-bool g_bLastActiveSurvivorDeathOverride = false;
 bool g_bHumanConnected[MAXPLAYERS + 1];
 bool g_bHumanAfk[MAXPLAYERS + 1];
-Handle g_hAfkReturnTimer[MAXPLAYERS + 1];
-int g_iAfkReturnSeconds[MAXPLAYERS + 1];
 bool g_bManualAfkUnlinkTimerActive[MAXPLAYERS + 1];
 float g_fManualAfkUnlinkUntil[MAXPLAYERS + 1];
 char g_sAfkMelee[MAXPLAYERS + 1][MELEE_SCRIPT_LENGTH];
 int g_iAfkMeleeRef[MAXPLAYERS + 1];
 int g_iLastAfkBotUserId[MAXPLAYERS + 1];
-int g_iPendingJoinBotUserId[MAXPLAYERS + 1];
-bool g_bPendingJoinAfterLock[MAXPLAYERS + 1];
-bool g_bExecutingQueuedTakeover[MAXPLAYERS + 1];
-char g_sPendingJoinTarget[MAXPLAYERS + 1][JOIN_TARGET_LENGTH];
+bool g_bExecutingTakeover[MAXPLAYERS + 1];
+bool g_bNativeJoinPending[MAXPLAYERS + 1];
+int g_iNativeJoinSpectatedBotUserId[MAXPLAYERS + 1];
 float g_fKeepDeadUntil[MAXPLAYERS + 1];
 float g_fSuppressSpectatorReminderUntil[MAXPLAYERS + 1];
-
-char g_sNoBotMessage[RbsLanguage_Count][192] =
-{
-    "\x05[RBS AFK] \x01No Survivor bot is available. Wait until a Survivor becomes available.",
-    "\x05[RBS AFK] \x01No hay ningún bot superviviente disponible. Espera hasta que haya un superviviente disponible.",
-    "\x05[RBS AFK] \x01Nenhum bot sobrevivente está disponível. Espere até que um sobrevivente fique disponível."
-};
-
-char g_sInvalidCharacterMessage[RbsLanguage_Count][224] =
-{
-    "\x05[RBS AFK] \x01Unknown Survivor \x03%s\x01. Use Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis or Louis.",
-    "\x05[RBS AFK] \x01Superviviente desconocido: \x03%s\x01. Usa Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis o Louis.",
-    "\x05[RBS AFK] \x01Sobrevivente desconhecido: \x03%s\x01. Use Nick, Rochelle, Coach, Ellis, Bill, Zoey, Francis ou Louis."
-};
-
-char g_sJoinedDeadMessage[RbsLanguage_Count][192] =
-{
-    "\x05[RBS AFK] \x01You took over dead \x03%s\x01. Wait to be rescued.",
-    "\x05[RBS AFK] \x01Tomaste el control de \x03%s\x01 muerto. Espera a que te rescaten.",
-    "\x05[RBS AFK] \x01Você assumiu o controle de \x03%s\x01 morto. Espere ser resgatado."
-};
-
-char g_sTakeoverFailedMessage[RbsLanguage_Count][128] =
-{
-    "\x05[RBS AFK] \x01The bot takeover failed.",
-    "\x05[RBS AFK] \x01No se pudo controlar el bot.",
-    "\x05[RBS AFK] \x01Não foi possível assumir o bot."
-};
-
-
-char g_sReturnLockedHint[RbsLanguage_Count][128] =
-{
-    "Joining in %d...",
-    "Entrando en %d...",
-    "Entrando em %d..."
-};
-
-char g_sDeathJoinReminderMessage[RbsLanguage_Count][192] =
-{
-    "\x05[RBS AFK] \x01You died. Type \x04!afk\x01, then \x04!join\x01 to switch Survivor.",
-    "\x05[RBS AFK] \x01Moriste. Escribe \x04!afk\x01 y luego \x04!join\x01 para cambiar de superviviente.",
-    "\x05[RBS AFK] \x01Você morreu. Digite \x04!afk\x01 e depois \x04!join\x01 para trocar de Sobrevivente."
-};
-
-char g_sSpectatorJoinReminderMessage[RbsLanguage_Count][160] =
-{
-    "\x05[RBS AFK] \x01You are a spectator. Type \x04!join\x01 to enter the game.",
-    "\x05[RBS AFK] \x01Estás como espectador. Escribe \x04!join\x01 para entrar en la partida.",
-    "\x05[RBS AFK] \x01Você está como espectador. Digite \x04!join\x01 para entrar no jogo."
-};
-
-
-char g_sGoAfkFirstMessage[RbsLanguage_Count][160] =
-{
-    "\x05[RBS AFK] \x01You must go AFK first before using \x04!join\x01.",
-    "\x05[RBS AFK] \x01Debes ir AFK primero antes de usar \x04!join\x01.",
-    "\x05[RBS AFK] \x01Você precisa ficar AFK primeiro antes de usar \x04!join\x01."
-};
 
 public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errMax)
 {
@@ -196,6 +166,8 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errMax)
 
 public void OnPluginStart()
 {
+    LoadTranslations("l4d2_rbs_afk.phrases");
+
     PrepareTakeoverSDKCalls();
 
     g_hAllBotGame = FindConVar("sb_all_bot_game");
@@ -206,6 +178,7 @@ public void OnPluginStart()
     if (g_hAllBotGame != null)
     {
         g_bHadAllBotGame = true;
+        g_hAllBotGame.AddChangeHook(ConVar_AllBotGameChanged);
     }
 
     for (int client = 1; client <= MaxClients; client++)
@@ -224,6 +197,14 @@ public void OnPluginStart()
     RegConsoleCmd("sm_away", Command_ManualAfk);
     RegConsoleCmd("sm_join", Command_Join);
     RegConsoleCmd("sm_j", Command_Join);
+    RegConsoleCmd("sm_jn", Command_Join);
+    RegConsoleCmd("sm_jr", Command_Join);
+    RegConsoleCmd("sm_jc", Command_Join);
+    RegConsoleCmd("sm_je", Command_Join);
+    RegConsoleCmd("sm_jb", Command_Join);
+    RegConsoleCmd("sm_jz", Command_Join);
+    RegConsoleCmd("sm_jf", Command_Join);
+    RegConsoleCmd("sm_jl", Command_Join);
     RegConsoleCmd("sm_unreserve", Command_UnreserveLobby, "sm_unreserve - manually remove the lobby reservation");
     AddCommandListener(Command_GoAwayFromKeyboard, "go_away_from_keyboard");
     AddCommandListener(Command_JoinTeam, "jointeam");
@@ -236,7 +217,6 @@ public void OnPluginStart()
 
     HookUserMessage(g_umTextMsg, UserMessage_TextMsg, true);
 
-    PrecacheSound(AFK_RETURN_LOCK_SOUND, true);
 
     HookEvent("player_bot_replace", Event_PlayerBotReplace);
     HookEvent("bot_player_replace", Event_BotPlayerReplace);
@@ -256,16 +236,14 @@ public void OnPluginStart()
     }
     CreateTimer(LOBBY_UNRESERVE_CHECK_INTERVAL, Timer_UnreserveLobby, _, TIMER_REPEAT);
 
-    // AFK state controls all-bot play while humans are present.
-    // The empty-server heartbeat itself always runs; with humans present its
-    // callback immediately does nothing.
-    UpdateAllBotGameForAfkState();
+    // Any connected real human requires all-bot play to remain enabled,
+    // regardless of AFK, team, life or loading state.
+    UpdateAllBotGameForHumanPresence();
     EnsureEmptyServerRestoreTimer();
 }
 
 public void OnMapStart()
 {
-    PrecacheSound(AFK_RETURN_LOCK_SOUND, true);
     StopFirstHumanLobbyUnlockTimer();
     g_bFirstHumanLobbyUnlockStarted = false;
 
@@ -277,14 +255,10 @@ public void OnMapStart()
     // player is still loading. A fresh connection arms it from OnClientConnected
     // / OnClientPutInServer; carried players arm it on their first spawn here.
 
-    // A map change cannot inherit the previous round's last-survivor-death
-    // protection. The upcoming round_start will perform the same reset again.
-    g_bLastActiveSurvivorDeathOverride = false;
-
-    // A map transition starts a fresh empty-room count. The heartbeat is
-    // recreated for every map and remains present whether humans are here or not.
+    // A map transition starts a fresh empty-room count. Connected humans
+    // continue to hold sb_all_bot_game at 1 throughout map loading.
     g_iEmptyServerChecks = 0;
-    UpdateAllBotGameForAfkState();
+    UpdateAllBotGameForHumanPresence();
     EnsureEmptyServerRestoreTimer();
 }
 
@@ -292,7 +266,8 @@ public void OnMapEnd()
 {
     for (int client = 1; client <= MaxClients; client++)
     {
-        ResetAfkReturnCountdownState(client);
+        ClearPendingNativeJoin(client);
+        ResetTraceInput(client);
     }
 
     // TIMER_FLAG_NO_MAPCHANGE also prevents carrying these timers across maps,
@@ -325,14 +300,11 @@ public void OnClientConnected(int client)
         return;
     }
 
-    // A real human connection cancels empty-server recovery progress, but the
-    // heartbeat timer itself remains alive and simply does nothing while humans
-    // are present.
+    // Connection presence alone enables all-bot play, even before the human
+    // finishes loading or chooses a team.
     g_iEmptyServerChecks = 0;
+    SetAllBotGame(true);
     TryStartFirstHumanLobbyUnlockTimer();
-
-    // Old reliable pattern: lifecycle hooks may ensure the heartbeat freely.
-    // If it already exists, EnsureEmptyServerRestoreTimer() is a no-op.
     EnsureEmptyServerRestoreTimer();
 }
 
@@ -342,11 +314,10 @@ public void OnClientPutInServer(int client)
 
     if (IsHumanInGame(client))
     {
+        g_bHumanConnected[client] = true;
         g_iEmptyServerChecks = 0;
+        SetAllBotGame(true);
         TryStartFirstHumanLobbyUnlockTimer();
-        UpdateAllBotGameForAfkState();
-
-        // Same redundant watchdog call used by the older reliable version.
         EnsureEmptyServerRestoreTimer();
     }
 }
@@ -361,29 +332,19 @@ public void OnClientDisconnect(int client)
 
     if (wasHuman)
     {
+        // A disconnect never disables all-bot play. If another human remains,
+        // they still require sb_all_bot_game=1; if this was the last human,
+        // keep it enabled while the staged empty-room recovery runs.
+        g_iEmptyServerChecks = 0;
+        SetAllBotGame(true);
+        EnsureEmptyServerRestoreTimer();
+
         if (!HasTrackedRealHuman())
         {
-            // The last real human left. Keep the bot-only game alive while the
-            // empty-room heartbeat performs default-map recovery and eventually
-            // disables all-bot play again for hibernation.
-            SetAllBotGameForEmptyRecovery();
-            g_iEmptyServerChecks = 0;
-            EnsureEmptyServerRestoreTimer();
-
             LogMessage(
                 "[RBS AFK] Last real human disconnected; sb_all_bot_game set to 1 and empty-room recovery armed."
             );
         }
-        else
-        {
-            // Other humans remain; the heartbeat stays alive but its callback
-            // does nothing while any real human is connected.
-            QueueAllBotGameRefresh();
-        }
-
-        // Restore the old watchdog behavior: every real-human disconnect makes
-        // sure the repeating heartbeat handle exists.
-        EnsureEmptyServerRestoreTimer();
     }
 }
 
@@ -440,7 +401,19 @@ public Action Command_UnreserveLobby(int client, int args)
 
     if (client == 0 || ShouldPrintAfkChat())
     {
-        ReplyToCommand(client, "[RBS AFK] Lobby reservation has been removed.");
+        if (client == 0)
+        {
+            // Keep server-console output in English.
+            ReplyToCommand(client, "[RBS AFK] Lobby reservation has been removed.");
+        }
+        else if (GetCmdReplySource() == SM_REPLY_TO_CONSOLE)
+        {
+            ReplyToCommand(client, "[RBS AFK] %T", "AFK_LobbyUnreserved", client);
+        }
+        else
+        {
+            SendAfkChat(client, "[RBS AFK] ", "%T", "AFK_LobbyUnreserved", client);
+        }
     }
 
     return Plugin_Handled;
@@ -455,6 +428,8 @@ public Action Command_GoAwayFromKeyboard(int client, const char[] command, int a
      */
     if (IsHumanInGame(client) && GetClientTeam(client) == TEAM_SURVIVOR)
     {
+        TraceAfkCommand(client, "native idle command", argc);
+        TraceAfkState(client, "native idle command");
         SaveAfkMelee(client);
     }
 
@@ -489,14 +464,10 @@ public Action Command_JoinTeam(int client, const char[] command, int argc)
         return Plugin_Continue;
     }
 
-    if (PrepareDefaultPendingJoin(client))
-    {
-        StartAfkReturnLockCountdown(client);
-    }
-    else if (ShouldPrintAfkChat())
-    {
-        PrintToChat(client, g_sNoBotMessage[GetRbsLanguage(client)]);
-    }
+    TraceAfkCommand(client, "jointeam request", argc);
+    TraceAfkState(client, "jointeam request");
+    ClearPendingNativeJoin(client);
+    AttemptJoin(client, "");
 
     return Plugin_Handled;
 }
@@ -508,9 +479,8 @@ public Action L4D_OnTakeOverBot(int client)
         return Plugin_Continue;
     }
 
-    // The countdown has already completed for the plugin's own queued SDK
-    // takeover, so do not feed it back into another countdown.
-    if (g_bExecutingQueuedTakeover[client])
+    // Allow the plugin's own SDK takeover through the native hook.
+    if (g_bExecutingTakeover[client])
     {
         return Plugin_Continue;
     }
@@ -520,120 +490,59 @@ public Action L4D_OnTakeOverBot(int client)
         return Plugin_Continue;
     }
 
-    if (PrepareDefaultPendingJoin(client))
+    TraceAfkInput(client, "native takeover request");
+
+    if (!HasAvailableBotForClient(client))
     {
-        StartAfkReturnLockCountdown(client);
+        if (ShouldPrintAfkChat())
+        {
+            SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_NoBot", client);
+        }
+        return Plugin_Handled;
     }
-    else if (ShouldPrintAfkChat())
+
+    // Do not call TakeOverBot recursively from its own native pre-hook.
+    // The next frame is only a safe execution boundary, not a join delay.
+    if (!g_bNativeJoinPending[client])
     {
-        PrintToChat(client, g_sNoBotMessage[GetRbsLanguage(client)]);
+        TraceAfkState(client, "native takeover hook");
+
+        // The engine may change m_hObserverTarget while finishing the current
+        // input command, even though its TakeOverBot call has been blocked.
+        // Preserve the exact available bot (or absence of one) at this request.
+        int spectated = FindSpectatedAvailableBot(client);
+        g_iNativeJoinSpectatedBotUserId[client] =
+            spectated != 0 ? GetClientUserId(spectated) : 0;
+        TraceAfkCandidate(client, spectated, "native captured observer");
+        g_bNativeJoinPending[client] = true;
+        RequestFrame(Frame_NativeJoin, GetClientUserId(client));
     }
 
     return Plugin_Handled;
 }
 
-
-void CancelAfkReturnTimer(int client)
-{
-    if (g_hAfkReturnTimer[client] != null)
-    {
-        delete g_hAfkReturnTimer[client];
-    }
-
-    g_iAfkReturnSeconds[client] = 0;
-}
-
-void ResetAfkReturnCountdownState(int client)
-{
-    if (client < 1 || client > MaxClients)
-    {
-        return;
-    }
-
-    // Entering AFK/idle never starts or consumes the return delay.
-    CancelAfkReturnTimer(client);
-    ClearPendingJoinRequest(client);
-}
-
-void StartAfkReturnLockCountdown(int client)
-{
-    if (!IsHumanInGame(client) || g_hAfkReturnTimer[client] != null)
-    {
-        return;
-    }
-
-    // One repeating timer owns the full countdown. Show 3 immediately,
-    // then 2 and 1 on successive ticks; further requests do not restart it.
-    g_iAfkReturnSeconds[client] = RoundToCeil(AFK_RETURN_LOCK_SECONDS);
-    g_hAfkReturnTimer[client] = CreateTimer(
-        1.0,
-        Timer_AfkReturnLockCountdown,
-        GetClientUserId(client),
-        TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE
-    );
-    ShowAfkReturnLockHint(client, g_iAfkReturnSeconds[client]);
-}
-
-public Action Timer_AfkReturnLockCountdown(Handle timer, any userId)
+public void Frame_NativeJoin(any userId)
 {
     int client = GetClientOfUserId(userId);
-    if (client == 0 || g_hAfkReturnTimer[client] != timer)
-    {
-        return Plugin_Stop;
-    }
-
-    if (!IsHumanInGame(client) || !g_bPendingJoinAfterLock[client])
-    {
-        g_hAfkReturnTimer[client] = null;
-        g_iAfkReturnSeconds[client] = 0;
-        ClearPendingJoinRequest(client);
-        return Plugin_Stop;
-    }
-
-    g_iAfkReturnSeconds[client]--;
-    if (g_iAfkReturnSeconds[client] > 0)
-    {
-        ShowAfkReturnLockHint(client, g_iAfkReturnSeconds[client]);
-        return Plugin_Continue;
-    }
-
-    // Clear the handle before takeover: bot_player_replace can reset state
-    // synchronously during the SDK call. Do not delete the executing timer.
-    // At zero, take over immediately without another hint or sound.
-    g_hAfkReturnTimer[client] = null;
-    g_iAfkReturnSeconds[client] = 0;
-    AttemptJoin(client);
-    return Plugin_Stop;
-}
-
-void ShowAfkReturnLockHint(int client, int seconds)
-{
-    if (!IsHumanInGame(client))
+    if (!IsHumanInGame(client) || !g_bNativeJoinPending[client])
     {
         return;
     }
 
-    PrintHintText(
-        client,
-        g_sReturnLockedHint[GetRbsLanguage(client)],
-        seconds
-    );
+    TraceAfkState(client, "native takeover next frame");
+    int spectatedBotUserId = g_iNativeJoinSpectatedBotUserId[client];
+    ClearPendingNativeJoin(client);
+    if (GetClientTeam(client) == TEAM_SPECTATOR || L4D_IsPlayerIdle(client))
+    {
+        TraceAfkCandidate(client, GetClientOfUserId(spectatedBotUserId), "native deferred captured observer");
+        AttemptJoin(client, "", spectatedBotUserId);
+    }
+}
 
-    EmitSoundToClient(
-        client,
-        AFK_RETURN_LOCK_SOUND,
-        SOUND_FROM_PLAYER,
-        SNDCHAN_STATIC,
-        SNDLEVEL_NORMAL,
-        SND_NOFLAGS,
-        SNDVOL_NORMAL,
-        SNDPITCH_NORMAL,
-        -1,
-        NULL_VECTOR,
-        NULL_VECTOR,
-        true,
-        0.0
-    );
+void ClearPendingNativeJoin(int client)
+{
+    g_bNativeJoinPending[client] = false;
+    g_iNativeJoinSpectatedBotUserId[client] = 0;
 }
 
 
@@ -641,6 +550,17 @@ public Action Command_ManualAfk(int client, int args)
 {
     if (!IsHumanInGame(client))
     {
+        return Plugin_Handled;
+    }
+
+    TraceAfkCommand(client, "manual AFK command", args);
+
+    // Direct console use requires confirmed group membership. SourceMod's
+    // chat triggers use SM_REPLY_TO_CHAT and remain available to everyone.
+    if (GetCmdReplySource() == SM_REPLY_TO_CONSOLE && !RBSPData_IsMember(client))
+    {
+        SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_MembershipRequired", client);
+        PrintHintText(client, "%T", "AFK_MembershipRequiredHint", client);
         return Plugin_Handled;
     }
 
@@ -656,13 +576,15 @@ public Action Command_ManualAfk(int client, int args)
      * This applies only to the chat AFK aliases. Native/automatic idle is
      * deliberately left on the engine's normal player_bot_replace path.
      */
+    TraceAfkState(client, "manual AFK before team change");
     SaveAfkMelee(client);
 
     int userId = GetClientUserId(client);
 
     ChangeClientTeam(client, TEAM_SPECTATOR);
+    TraceAfkState(client, "manual AFK after team change");
     SetHumanAfkState(client, true);
-    ResetAfkReturnCountdownState(client);
+    ClearPendingNativeJoin(client);
 
     int linkedBot = FindBotLinkedToHuman(client);
     if (linkedBot != 0)
@@ -671,7 +593,9 @@ public Action Command_ManualAfk(int client, int args)
     }
 
     ClearBotLinksForHuman(userId, client);
+    InitializeAfkObserver(client);
     StartManualAfkUnlinkTimer(client);
+    TraceAfkState(client, "manual AFK after unlink");
 
     EnsureEmptyServerRestoreTimer();
 
@@ -679,6 +603,92 @@ public Action Command_ManualAfk(int client, int args)
 }
 
 
+
+// The observer target alone does not take a client out of free roam.
+// Seed the camera once, without linking/reserving a bot or forcing later views.
+void InitializeAfkObserver(int client)
+{
+    if (!IsHumanInGame(client)
+        || GetClientTeam(client) != TEAM_SPECTATOR
+        || !HasEntProp(client, Prop_Send, "m_hObserverTarget")
+        || !HasEntProp(client, Prop_Send, "m_iObserverMode"))
+    {
+        return;
+    }
+
+    int target = FindInitialAfkObserverTarget(client);
+    if (target == 0)
+    {
+        // No living eligible Survivor: let the engine manage its camera.
+        if (g_bDebug)
+        {
+            LogMessage("[RBS AFK TRACE] AFK observer initialization skipped: human_uid=%d no living target", GetClientUserId(client));
+        }
+        return;
+    }
+
+    if (g_bDebug)
+    {
+        LogMessage("[RBS AFK TRACE] AFK observer before initialization human_uid=%d mode=%d target_index=%d",
+            GetClientUserId(client), GetEntProp(client, Prop_Send, "m_iObserverMode"),
+            GetEntPropEnt(client, Prop_Send, "m_hObserverTarget"));
+    }
+
+    // Camera only. SetHumanSpec would reserve the watched bot.
+    SetEntPropEnt(client, Prop_Send, "m_hObserverTarget", target);
+    SetEntProp(client, Prop_Send, "m_iObserverMode", AFK_OBSERVER_MODE_CHASE);
+
+    if (g_bDebug)
+    {
+        LogMessage("[RBS AFK TRACE] AFK observer initialized human_uid=%d mode=%d target_index=%d target_uid=%d target=%N bot=%d",
+            GetClientUserId(client), GetEntProp(client, Prop_Send, "m_iObserverMode"),
+            GetEntPropEnt(client, Prop_Send, "m_hObserverTarget"), GetClientUserId(target), target, IsFakeClient(target));
+    }
+}
+
+int FindInitialAfkObserverTarget(int client)
+{
+    // Prefer the Survivor released by this AFK transition, even if incapped.
+    int bot = GetClientOfUserId(g_iLastAfkBotUserId[client]);
+    if (IsAvailableSurvivorBotForClient(bot, client) && IsPlayerAlive(bot))
+    {
+        return bot;
+    }
+
+    // Prefer a standing available bot, then an incapacitated living bot.
+    // This is a camera-only fallback; it does not alter join ordering.
+    int incapacitatedBot = 0;
+    for (bot = 1; bot <= MaxClients; bot++)
+    {
+        if (!IsAvailableSurvivorBotForClient(bot, client) || !IsPlayerAlive(bot))
+        {
+            continue;
+        }
+        if (GetJoinBotState(bot) == JoinBotState_Standing)
+        {
+            return bot;
+        }
+        if (incapacitatedBot == 0)
+        {
+            incapacitatedBot = bot;
+        }
+    }
+    if (incapacitatedBot != 0)
+    {
+        return incapacitatedBot;
+    }
+
+    // Watching a human is allowed, but never grants a takeover of that human.
+    for (int player = 1; player <= MaxClients; player++)
+    {
+        if (player != client && IsHumanInGame(player)
+            && GetClientTeam(player) == TEAM_SURVIVOR && IsPlayerAlive(player))
+        {
+            return player;
+        }
+    }
+    return 0;
+}
 
 public Action Timer_ClearManualAfkLink(Handle timer, any serial)
 {
@@ -781,15 +791,17 @@ bool ShouldPrintAfkChat()
 
 void PrintDeathJoinReminder(int client)
 {
-    if (!IsHumanInGame(client) || !ShouldPrintAfkChat())
+    if (!IsHumanInGame(client)
+        || !ShouldPrintAfkChat()
+        || !HasAvailableAliveBotForClient(client))
     {
         return;
     }
 
-    PrintToChat(client, g_sDeathJoinReminderMessage[GetRbsLanguage(client)]);
+    SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_DeathJoinReminder", client);
 
-    // If the dead player immediately uses !afk, that team change must not
-    // produce a second join reminder right after the death instructions.
+    // The direct dead-player !join path may move the client to Spectator
+    // immediately before takeover; suppress a duplicate Spectator reminder.
     g_fSuppressSpectatorReminderUntil[client] =
         GetGameTime() + DEATH_SPECTATOR_REMINDER_COOLDOWN;
 }
@@ -806,7 +818,7 @@ void PrintSpectatorJoinReminder(int client)
         return;
     }
 
-    PrintToChat(client, g_sSpectatorJoinReminderMessage[GetRbsLanguage(client)]);
+    SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_SpectatorJoinReminder", client);
 }
 
 void GetSurvivorCharacterName(int client, char[] characterName, int maxLength)
@@ -860,15 +872,21 @@ public Action Command_Join(int client, int args)
         return Plugin_Handled;
     }
 
-    if (GetClientTeam(client) != TEAM_SPECTATOR && !L4D_IsPlayerIdle(client))
-    {
-        if (ShouldPrintAfkChat())
-        {
-            PrintToChat(client, g_sGoAfkFirstMessage[GetRbsLanguage(client)]);
-        }
+    TraceAfkCommand(client, "join command", args);
 
+    // Direct console use requires confirmed group membership. SourceMod's
+    // chat triggers use SM_REPLY_TO_CHAT and remain available to everyone.
+    if (GetCmdReplySource() == SM_REPLY_TO_CONSOLE && !RBSPData_IsMember(client))
+    {
+        SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_JoinMembershipRequired", client);
+        PrintHintText(client, "%T", "AFK_JoinMembershipRequiredHint", client);
         return Plugin_Handled;
     }
+
+    bool deadSurvivor = GetClientTeam(client) == TEAM_SURVIVOR && !IsPlayerAlive(client);
+    bool activeSurvivor = GetClientTeam(client) == TEAM_SURVIVOR
+        && IsPlayerAlive(client)
+        && !L4D_IsPlayerIdle(client);
 
     char requestedTarget[JOIN_TARGET_LENGTH];
     requestedTarget[0] = '\0';
@@ -879,109 +897,143 @@ public Action Command_Join(int client, int args)
         StripQuotes(requestedTarget);
         TrimString(requestedTarget);
     }
+    else
+    {
+        // Compact aliases such as !jz and !je are registered as sm_jz/sm_je.
+        // Treat the final character as the same target initial accepted by !j z.
+        char invokedCommand[16];
+        GetCmdArg(0, invokedCommand, sizeof(invokedCommand));
 
-    // Invalid character text is not a takeover request, so report it
-    // immediately without creating or affecting a takeover countdown.
+        if (strlen(invokedCommand) == 5
+            && StrContains(invokedCommand, "sm_j", false) == 0)
+        {
+            requestedTarget[0] = invokedCommand[4];
+            requestedTarget[1] = '\0';
+        }
+    }
+
+    // Active living Survivors may switch directly only when they name the
+    // exact target character. Plain !join keeps the established !afk-first rule.
+    if (activeSurvivor && requestedTarget[0] == '\0')
+    {
+        if (ShouldPrintAfkChat())
+        {
+            SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_GoAfkFirst", client);
+        }
+
+        return Plugin_Handled;
+    }
+
+    // Other active/non-spectator states cannot use !join unless they are a
+    // dead Survivor, a valid direct-switch Survivor, a Spectator or native-idle.
+    if (!deadSurvivor
+        && !activeSurvivor
+        && GetClientTeam(client) != TEAM_SPECTATOR
+        && !L4D_IsPlayerIdle(client))
+    {
+        if (ShouldPrintAfkChat())
+        {
+            SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_GoAfkFirst", client);
+        }
+
+        return Plugin_Handled;
+    }
+
+    // Invalid character text is not a takeover request; report it immediately.
     if (requestedTarget[0] != '\0'
         && SurvivorNameToCharacter(requestedTarget) == -1)
     {
         if (ShouldPrintAfkChat())
         {
-            PrintToChat(
-                client,
-                g_sInvalidCharacterMessage[GetRbsLanguage(client)],
-                requestedTarget
-            );
+            SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_InvalidCharacter", client, requestedTarget);
         }
 
         return Plugin_Handled;
     }
 
-    // No existing Survivor bot means there is no takeover to queue. Keep this
-    // as an immediate chat result and do not start a misleading countdown.
-    if (!HasAvailableBotForClient(client))
+    bool hasJoinBot = false;
+
+    if (activeSurvivor)
+    {
+        // Direct active-player switching is exact-target only. Never silently
+        // move the player to another character if their requested bot is busy.
+        int character = SurvivorNameToCharacter(requestedTarget);
+        int requestedBot = FindAvailableBotByCharacter(client, character);
+        hasJoinBot = requestedBot > 0;
+    }
+    else if (deadSurvivor)
+    {
+        hasJoinBot = HasAvailableAliveBotForClient(client);
+    }
+    else
+    {
+        hasJoinBot = HasAvailableBotForClient(client);
+    }
+
+    if (!hasJoinBot)
     {
         if (ShouldPrintAfkChat())
         {
-            PrintToChat(client, g_sNoBotMessage[GetRbsLanguage(client)]);
+            SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_NoBot", client);
         }
 
         return Plugin_Handled;
     }
 
-    StorePendingJoinRequest(client, requestedTarget);
-    g_bPendingJoinAfterLock[client] = true;
-    StartAfkReturnLockCountdown(client);
+    ClearPendingNativeJoin(client);
+    AttemptJoin(client, requestedTarget);
     return Plugin_Handled;
 }
 
-void ClearPendingJoinRequest(int client)
+// -1 means a normal command should read the live observer target.
+// 0 means a native request captured no available observer; do not read it again.
+void AttemptJoin(int client, const char[] requestedTarget, int capturedSpectatedBotUserId = -1)
 {
-    if (client < 1 || client > MaxClients)
+    // An active living Survivor may switch directly to the exact named bot.
+    // This branch intentionally has no fallback to another character.
+    if (GetClientTeam(client) == TEAM_SURVIVOR
+        && IsPlayerAlive(client)
+        && !L4D_IsPlayerIdle(client))
     {
+        AttemptActiveSurvivorJoin(client, requestedTarget);
         return;
     }
 
-    g_bPendingJoinAfterLock[client] = false;
-    g_iPendingJoinBotUserId[client] = 0;
-    g_sPendingJoinTarget[client][0] = '\0';
-}
-
-void StorePendingJoinRequest(int client, const char[] requestedTarget)
-{
-    g_iPendingJoinBotUserId[client] = 0;
-    strcopy(
-        g_sPendingJoinTarget[client],
-        JOIN_TARGET_LENGTH,
-        requestedTarget
-    );
-
-    int spectated = FindSpectatedAvailableBot(client);
-    if (spectated != 0)
+    // A dead Survivor can use !join directly. This path only considers living,
+    // unreserved Survivor bots and moves the dead client to Spectator as part
+    // of the takeover operation; no separate !afk command is required.
+    if (GetClientTeam(client) == TEAM_SURVIVOR && !IsPlayerAlive(client))
     {
-        g_iPendingJoinBotUserId[client] = GetClientUserId(spectated);
-    }
-}
-
-bool PrepareDefaultPendingJoin(int client)
-{
-    if (!IsHumanInGame(client) || !HasAvailableBotForClient(client))
-    {
-        return false;
+        AttemptDeadSurvivorJoin(client, requestedTarget);
+        return;
     }
 
-    StorePendingJoinRequest(client, "");
-    g_bPendingJoinAfterLock[client] = true;
-    return true;
-}
-
-void AttemptJoin(int client)
-{
-    g_bPendingJoinAfterLock[client] = false;
-
-    // Re-check after the three-second join delay. Never convert an active player
-    // to AFK/Spectator as part of !join.
+    // Never convert an active living player to AFK/Spectator as part of !join.
     if (GetClientTeam(client) != TEAM_SPECTATOR && !L4D_IsPlayerIdle(client))
     {
         if (ShouldPrintAfkChat())
         {
-            PrintToChat(client, g_sGoAfkFirstMessage[GetRbsLanguage(client)]);
+            SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_GoAfkFirst", client);
         }
-
-        ClearPendingJoinRequest(client);
         return;
     }
 
-    int spectatedBotUserId = g_iPendingJoinBotUserId[client];
-    g_iPendingJoinBotUserId[client] = 0;
-
+    TraceAfkState(client, "AttemptJoin selection");
+    bool useCapturedObserver = capturedSpectatedBotUserId >= 0;
+    int spectatedBotUserId = capturedSpectatedBotUserId;
+    if (!useCapturedObserver)
+    {
+        int spectated = FindSpectatedAvailableBot(client);
+        spectatedBotUserId = spectated != 0 ? GetClientUserId(spectated) : 0;
+    }
     bool attemptedAny = false;
     bool invalidTarget = false;
 
     if (TryJoinSurvivorInOrder(
         client,
-        g_sPendingJoinTarget[client],
+        requestedTarget,
         spectatedBotUserId,
+        useCapturedObserver,
         attemptedAny,
         invalidTarget
     ))
@@ -993,14 +1045,8 @@ void AttemptJoin(int client)
     {
         if (ShouldPrintAfkChat())
         {
-            PrintToChat(
-                client,
-                g_sInvalidCharacterMessage[GetRbsLanguage(client)],
-                g_sPendingJoinTarget[client]
-            );
+            SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_InvalidCharacter", client, requestedTarget);
         }
-
-        ClearPendingJoinRequest(client);
         return;
     }
 
@@ -1010,16 +1056,157 @@ void AttemptJoin(int client)
     }
     else if (ShouldPrintAfkChat())
     {
-        PrintToChat(client, g_sNoBotMessage[GetRbsLanguage(client)]);
+        SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_NoBot", client);
+    }
+}
+
+void AttemptActiveSurvivorJoin(int client, const char[] requestedTarget)
+{
+    if (requestedTarget[0] == '\0')
+    {
+        if (ShouldPrintAfkChat())
+        {
+            SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_GoAfkFirst", client);
+        }
+        return;
     }
 
-    ClearPendingJoinRequest(client);
+    int character = SurvivorNameToCharacter(requestedTarget);
+    if (character == -1)
+    {
+        if (ShouldPrintAfkChat())
+        {
+            SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_InvalidCharacter", client, requestedTarget);
+        }
+        return;
+    }
+
+    int preferredBot = FindAvailableBotByCharacter(client, character);
+    if (preferredBot == 0)
+    {
+        if (ShouldPrintAfkChat())
+        {
+            SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_NoBot", client);
+        }
+        return;
+    }
+
+    bool attemptedAny = false;
+    if (!TryJoinCandidate(client, preferredBot, attemptedAny, true))
+    {
+        if (attemptedAny)
+        {
+            PrintTakeoverFailedInstructions(client);
+        }
+        else if (ShouldPrintAfkChat())
+        {
+            SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_NoBot", client);
+        }
+    }
+}
+
+void AttemptDeadSurvivorJoin(int client, const char[] requestedTarget)
+{
+    bool attemptedAny = false;
+    bool tried[MAXPLAYERS + 1];
+
+    for (int index = 0; index <= MaxClients; index++)
+    {
+        tried[index] = false;
+    }
+
+    // A requested character remains the strongest preference, but only if its
+    // bot is alive and not controlled/reserved by another human.
+    if (requestedTarget[0] != '\0')
+    {
+        int character = SurvivorNameToCharacter(requestedTarget);
+        if (character != -1)
+        {
+            int preferred = FindAvailableBotByCharacter(client, character);
+            if (TryJoinAliveCandidate(client, preferred, attemptedAny, tried))
+            {
+                return;
+            }
+        }
+    }
+
+    // Dead Survivors can still be observing a bot while their team remains
+    // Survivor, so inspect m_hObserverTarget without requiring Spectator team.
+    int observed = FindObservedAvailableBot(client);
+    if (TryJoinAliveCandidate(client, observed, attemptedAny, tried))
+    {
+        return;
+    }
+
+    // Prefer the bot this player previously left, but only while it is alive.
+    int previous = FindPreviousAfkBot(client);
+    if (TryJoinAliveCandidate(client, previous, attemptedAny, tried))
+    {
+        return;
+    }
+
+    // Final fallback: standing bots first, then incapacitated/ledge-hanging.
+    // BuildJoinCandidateList already orders by those states; skip dead bots.
+    int candidates[MAXPLAYERS + 1];
+    int candidateCount = BuildJoinCandidateList(client, candidates);
+
+    for (int index = 0; index < candidateCount; index++)
+    {
+        if (TryJoinAliveCandidate(client, candidates[index], attemptedAny, tried))
+        {
+            return;
+        }
+    }
+
+    if (attemptedAny)
+    {
+        PrintTakeoverFailedInstructions(client);
+    }
+    else if (ShouldPrintAfkChat())
+    {
+        SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_NoBot", client);
+    }
+}
+
+int FindObservedAvailableBot(int client)
+{
+    if (!IsHumanInGame(client)
+        || !HasEntProp(client, Prop_Send, "m_hObserverTarget"))
+    {
+        return 0;
+    }
+
+    int bot = GetEntPropEnt(client, Prop_Send, "m_hObserverTarget");
+    return IsAvailableSurvivorBotForClient(bot, client) ? bot : 0;
+}
+
+bool TryJoinAliveCandidate(
+    int client,
+    int bot,
+    bool &attemptedAny,
+    bool tried[MAXPLAYERS + 1]
+)
+{
+    if (bot < 1 || bot > MaxClients || tried[bot])
+    {
+        return false;
+    }
+
+    tried[bot] = true;
+
+    if (!IsAvailableSurvivorBotForClient(bot, client) || !IsPlayerAlive(bot))
+    {
+        return false;
+    }
+
+    return TryJoinCandidate(client, bot, attemptedAny);
 }
 
 bool TryJoinSurvivorInOrder(
     int client,
     const char[] preferredSurvivor,
     int spectatedBotUserId,
+    bool useCapturedObserver,
     bool &attemptedAny,
     bool &invalidTarget
 )
@@ -1045,13 +1232,17 @@ bool TryJoinSurvivorInOrder(
         }
     }
 
-    // Next try the Survivor bot the player was spectating when !join was issued.
+    // Next try the Survivor bot the player was spectating when the request
+    // was issued. For native requests, never substitute a next-frame target.
+    // If the captured bot is absent or no longer available, fall through to
+    // the previous AFK bot and the normal ordered candidates.
     int spectated = GetClientOfUserId(spectatedBotUserId);
-    if (!IsAvailableSurvivorBotForClient(spectated, client))
+    if (!useCapturedObserver && !IsAvailableSurvivorBotForClient(spectated, client))
     {
         spectated = FindSpectatedAvailableBot(client);
     }
 
+    TraceAfkCandidate(client, spectated, "spectated priority");
     if (TryJoinCandidate(client, spectated, attemptedAny))
     {
         return true;
@@ -1059,6 +1250,7 @@ bool TryJoinSurvivorInOrder(
 
     // Then try the player's previous AFK bot, but only while that bot is alive.
     int previous = FindPreviousAfkBot(client);
+    TraceAfkCandidate(client, previous, "previous AFK priority");
     if (IsAvailableSurvivorBotForClient(previous, client)
         && IsPlayerAlive(previous)
         && TryJoinCandidate(client, previous, attemptedAny))
@@ -1073,6 +1265,7 @@ bool TryJoinSurvivorInOrder(
 
     for (int index = 0; index < candidateCount; index++)
     {
+        TraceAfkCandidate(client, candidates[index], "fallback priority");
         if (TryJoinCandidate(client, candidates[index], attemptedAny))
         {
             return true;
@@ -1082,7 +1275,7 @@ bool TryJoinSurvivorInOrder(
     return false;
 }
 
-bool TryJoinCandidate(int client, int bot, bool &attemptedAny)
+bool TryJoinCandidate(int client, int bot, bool &attemptedAny, bool allowActiveSurvivorSwitch = false)
 {
     if (!IsAvailableSurvivorBotForClient(bot, client))
     {
@@ -1091,7 +1284,7 @@ bool TryJoinCandidate(int client, int bot, bool &attemptedAny)
 
     attemptedAny = true;
 
-    if (TryTakeOverJoinBot(client, bot))
+    if (TryTakeOverJoinBot(client, bot, allowActiveSurvivorSwitch))
     {
         return true;
     }
@@ -1103,13 +1296,13 @@ bool TryJoinCandidate(int client, int bot, bool &attemptedAny)
     return false;
 }
 
-bool TryTakeOverJoinBot(int client, int bot)
+bool TryTakeOverJoinBot(int client, int bot, bool allowActiveSurvivorSwitch = false)
 {
     char botCharacter[CHARACTER_NAME_LENGTH];
     GetSurvivorCharacterName(bot, botCharacter, sizeof(botCharacter));
     bool botWasAlive = IsPlayerAlive(bot);
 
-    if (!TakeOverExistingBot(client, bot, botWasAlive))
+    if (!TakeOverExistingBot(client, bot, botWasAlive, allowActiveSurvivorSwitch))
     {
         return false;
     }
@@ -1117,17 +1310,22 @@ bool TryTakeOverJoinBot(int client, int bot)
     SetHumanAfkState(client, false);
 
     g_iLastAfkBotUserId[client] = 0;
-    ClearPendingJoinRequest(client);
+    ClearPendingNativeJoin(client);
 
-    CreateTimer(AFK_MELEE_RESTORE_DELAY, Timer_RestoreAfkMelee, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
+    if (allowActiveSurvivorSwitch)
+    {
+        // The player is switching characters, not returning to their own AFK
+        // replacement bot. Do not transfer the old character's saved melee.
+        ClearSavedAfkMelee(client);
+    }
+    else
+    {
+        CreateTimer(AFK_MELEE_RESTORE_DELAY, Timer_RestoreAfkMelee, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
+    }
 
     if (!botWasAlive && ShouldPrintAfkChat())
     {
-        PrintToChat(
-            client,
-            g_sJoinedDeadMessage[GetRbsLanguage(client)],
-            botCharacter
-        );
+        SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_JoinedDead", client, botCharacter);
     }
 
     return true;
@@ -1140,7 +1338,7 @@ void PrintTakeoverFailedInstructions(int client)
         return;
     }
 
-    PrintToChat(client, g_sTakeoverFailedMessage[GetRbsLanguage(client)]);
+    SendAfkChat(client, AFK_CHAT_PREFIX, "%T", "AFK_TakeoverFailed", client);
 }
 
 public void Event_PlayerBotReplace(Event event, const char[] name, bool dontBroadcast)
@@ -1153,18 +1351,22 @@ public void Event_PlayerBotReplace(Event event, const char[] name, bool dontBroa
         return;
     }
 
+    TraceAfkCandidate(player, bot, "player_bot_replace event");
     RememberAfkBot(player, bot);
+    TraceAfkState(player, "player_bot_replace remembered");
 
     /*
      * This event is the authoritative confirmation that L4D2 actually moved
      * the human into its native idle state and linked the Survivor bot.
-     * Mark AFK immediately so sb_all_bot_game can protect a lone/fully-idle
-     * server. With multiple humans we preserve the native idle association;
-     * a lone idle human is converted to a real Spectator just after this event.
+     * Mark AFK immediately for the plugin's AFK/!join behavior. The
+     * sb_all_bot_game ConVar is independent of AFK state and remains 1
+     * whenever this real human is connected. With multiple humans we preserve
+     * the native idle association; a lone idle human is converted to a real
+     * Spectator just after this event.
      */
     SaveAfkMeleeFromSurvivor(player, bot);
     SetHumanAfkState(player, true);
-    ResetAfkReturnCountdownState(player);
+    ClearPendingNativeJoin(player);
 
     EnsureEmptyServerRestoreTimer();
 
@@ -1172,9 +1374,9 @@ public void Event_PlayerBotReplace(Event event, const char[] name, bool dontBroa
      * If this is the only real human in-game, turn native idle into a real
      * Spectator state after the engine has finished player_bot_replace.
      *
-     * sb_all_bot_game is already evaluated above through SetHumanAfkState().
-     * The delayed spectator conversion releases the Survivor bot from the
-     * engine's private idle-player link so a future player can use that bot.
+     * All-bot play remains enabled because this real human is still
+     * connected. The delayed Spectator conversion releases the Survivor bot
+     * from the engine's private idle-player link so a future player can use it.
      */
     if (CountRealHumansInGame() == 1)
     {
@@ -1202,6 +1404,7 @@ public Action Timer_ConvertLoneNativeIdleToSpectator(Handle timer, any playerUse
      * Capture the engine-linked idle bot before breaking the link. This keeps
      * !join's previous-AFK-bot preference working when the player comes back.
      */
+    TraceAfkState(client, "lone idle before conversion");
     int linkedBot = FindBotLinkedToHuman(client);
     if (linkedBot != 0)
     {
@@ -1209,6 +1412,10 @@ public Action Timer_ConvertLoneNativeIdleToSpectator(Handle timer, any playerUse
     }
 
     int userId = GetClientUserId(client);
+    // The replacement event also schedules this timer during manual AFK.
+    // Do not reset a camera that manual AFK already initialized.
+    bool initializeObserver = GetClientTeam(client) != TEAM_SPECTATOR
+        || linkedBot != 0 || L4D_IsPlayerIdle(client);
 
     if (GetClientTeam(client) != TEAM_SPECTATOR)
     {
@@ -1221,7 +1428,13 @@ public Action Timer_ConvertLoneNativeIdleToSpectator(Handle timer, any playerUse
      * proven unlink behavior used by manual !afk.
      */
     ClearBotLinksForHuman(userId, client);
+    if (initializeObserver)
+    {
+        InitializeAfkObserver(client);
+    }
     StartManualAfkUnlinkTimer(client);
+
+    TraceAfkState(client, "lone idle after unlink");
 
     // Keep explicit AFK state latched after the native idle link is removed.
     SetHumanAfkState(client, true);
@@ -1244,11 +1457,16 @@ public void Event_BotPlayerReplace(Event event, const char[] name, bool dontBroa
     }
 
     /*
-     * User/native takeover requests are routed through the on-demand countdown.
-     * Reaching bot_player_replace means the queued/native return completed, so
-     * cancel any stale countdown/request state immediately.
+     * Reaching bot_player_replace means the return completed, so cancel
+     * any pending native takeover request immediately.
      */
-    ResetAfkReturnCountdownState(player);
+    if (g_bDebug)
+    {
+        LogMessage("[RBS AFK TRACE] bot_player_replace raw human_uid=%d bot_uid=%d", event.GetInt("player"), event.GetInt("bot"));
+    }
+    TraceAfkCandidate(player, GetClientOfUserId(event.GetInt("bot")), "bot_player_replace event");
+    TraceAfkState(player, "bot_player_replace before reset");
+    ClearPendingNativeJoin(player);
     g_iLastAfkBotUserId[player] = 0;
 
     SetHumanAfkState(player, false);
@@ -1296,34 +1514,15 @@ public void Event_PlayerDeathPre(Event event, const char[] name, bool dontBroadc
         return;
     }
 
-    // One death-specific reminder. It also suppresses the Spectator-entry
-    // reminder for 30 seconds in case the player immediately uses !afk.
+    // One death-specific reminder. Death does not change sb_all_bot_game:
+    // the human remains connected, so the ConVar must remain 1.
     PrintDeathJoinReminder(client);
-
-    if (g_bHumanAfk[client] || g_bLastActiveSurvivorDeathOverride)
-    {
-        return;
-    }
-
-    // This pre hook runs in the dying player's death frame. If there is no
-    // other alive, non-AFK human Survivor, enable all-bot play immediately so
-    // the game cannot end the bot-supported round just because the last active
-    // human died.
-    if (!HasOtherAliveActiveHumanSurvivor(client))
-    {
-        g_bLastActiveSurvivorDeathOverride = true;
-        SetAllBotGame(true);
-    }
 }
 
 public void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 {
-    // The last-survivor-death protection is round-scoped. Clear only that
-    // latch, then immediately apply the real current AFK state. Do not force an
-    // artificial sb_all_bot_game 0 -> 1 transition on an empty/AFK room.
-    g_bLastActiveSurvivorDeathOverride = false;
-    UpdateAllBotGameForAfkState();
-
+    // Round state never changes the connection-based all-bot policy.
+    UpdateAllBotGameForHumanPresence();
     EnsureEmptyServerRestoreTimer();
 }
 
@@ -1559,6 +1758,19 @@ bool HasAvailableBotForClient(int client)
     return false;
 }
 
+bool HasAvailableAliveBotForClient(int client)
+{
+    for (int bot = 1; bot <= MaxClients; bot++)
+    {
+        if (IsAvailableSurvivorBotForClient(bot, client) && IsPlayerAlive(bot))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 bool IsBotReservedForOtherHuman(int bot, int requestingClient)
 {
     if (!IsSurvivorBot(bot))
@@ -1591,20 +1803,67 @@ bool IsBotReservedForOtherHuman(int bot, int requestingClient)
     return false;
 }
 
-bool TakeOverExistingBot(int client, int bot, bool botWasAlive)
+bool TakeOverExistingBot(int client, int bot, bool botWasAlive, bool allowActiveSurvivorSwitch = false)
 {
+    bool deadSurvivor = IsHumanInGame(client)
+        && GetClientTeam(client) == TEAM_SURVIVOR
+        && !IsPlayerAlive(client);
+    bool activeSurvivorSwitch = allowActiveSurvivorSwitch
+        && IsHumanInGame(client)
+        && GetClientTeam(client) == TEAM_SURVIVOR
+        && IsPlayerAlive(client)
+        && !L4D_IsPlayerIdle(client);
+
     if (!IsHumanInGame(client)
-        || (GetClientTeam(client) != TEAM_SPECTATOR && !L4D_IsPlayerIdle(client))
+        || (!deadSurvivor
+            && !activeSurvivorSwitch
+            && GetClientTeam(client) != TEAM_SPECTATOR
+            && !L4D_IsPlayerIdle(client))
+        || (deadSurvivor && !botWasAlive)
         || !IsSurvivorBot(bot)
         || IsBotReservedForOtherHuman(bot, client))
     {
         return false;
     }
 
-    SDKCall(g_hSetHumanSpec, bot, client);
-    g_bExecutingQueuedTakeover[client] = true;
+    if (deadSurvivor || activeSurvivorSwitch)
+    {
+        // Suppress the normal Spectator-entry reminder caused by this internal
+        // transition. The active player's old character is released to bot AI.
+        g_fSuppressSpectatorReminderUntil[client] =
+            GetGameTime() + DEATH_SPECTATOR_REMINDER_COOLDOWN;
+        ClearPendingNativeJoin(client);
+        ChangeClientTeam(client, TEAM_SPECTATOR);
+
+        if (GetClientTeam(client) != TEAM_SPECTATOR)
+        {
+            return false;
+        }
+
+        if (activeSurvivorSwitch)
+        {
+            SetHumanAfkState(client, true);
+            ClearBotLinksForHuman(GetClientUserId(client), client);
+            StartManualAfkUnlinkTimer(client);
+            EnsureEmptyServerRestoreTimer();
+        }
+    }
+
+    TraceAfkCandidate(client, bot, "SDK requested bot");
+    bool specResult = SDKCall(g_hSetHumanSpec, bot, client);
+    if (g_bDebug)
+    {
+        LogMessage("[RBS AFK TRACE] SetHumanSpec result=%d human_uid=%d", specResult, GetClientUserId(client));
+    }
+    TraceAfkState(client, "after SetHumanSpec");
+    g_bExecutingTakeover[client] = true;
     bool taken = SDKCall(g_hTakeOverBot, client, true);
-    g_bExecutingQueuedTakeover[client] = false;
+    g_bExecutingTakeover[client] = false;
+    if (g_bDebug)
+    {
+        LogMessage("[RBS AFK TRACE] TakeOverBot result=%d", taken);
+    }
+    TraceAfkState(client, "after TakeOverBot");
     if (!taken)
     {
         return false;
@@ -1700,29 +1959,53 @@ void CharacterIndexToName(int character, char[] name, int maxLength)
     }
 }
 
-int GetRbsLanguage(int client)
+// Format in the recipient's language, then send directly through MultiColors.
+// C_SayText2 always sets USERMSG_BLOCKHOOKS in the supplied include.
+void SendAfkChat(int client, const char[] prefix, const char[] format, any ...)
 {
-    int language = GetClientLanguage(client);
-
-    char code[16];
-    char languageName[64];
-    GetLanguageInfo(language, code, sizeof(code), languageName, sizeof(languageName));
-
-    if (StrEqual(code, "es", false)
-        || StrEqual(code, "las", false)
-        || StrContains(code, "es", false) == 0)
+    if (!IsHumanInGame(client))
     {
-        return RbsLanguage_Spanish;
+        return;
     }
 
-    if (StrEqual(code, "bp", false)
-        || StrEqual(code, "pt", false)
-        || StrContains(code, "pt", false) == 0)
-    {
-        return RbsLanguage_Portuguese;
-    }
+    char message[1024];
+    VFormat(message, sizeof(message), format, 4);
+    ReplaceString(message, sizeof(message), "{teamcolor}", "\x03");
+    ReplaceString(message, sizeof(message), "{yellow}", "\x04");
+    ReplaceString(message, sizeof(message), "{default}", "\x01");
 
-    return RbsLanguage_English;
+    // The MultiColors packet buffer is 250 bytes. Keep long localized
+    // messages intact by splitting at UTF-8 boundaries, preferably spaces.
+    int length = strlen(message);
+    int offset = 0;
+    char color = '\x01';
+    while (offset < length)
+    {
+        char packet[MAX_MESSAGE_LENGTH];
+        int header = FormatEx(packet, sizeof(packet), "\x01%s", prefix);
+        packet[header++] = color;
+        int available = sizeof(packet) - header - 1;
+        int end = offset + available;
+        if (end > length) end = length;
+        if (end < length)
+        {
+            while (end > offset && (message[end] & 0xC0) == 0x80) end--;
+            int space = end;
+            while (space > offset && message[space] != ' ') space--;
+            if (space > offset + available / 2) end = space;
+        }
+        if (end <= offset) break;
+        for (int i = offset; i < end; i++)
+        {
+            char c = message[i];
+            packet[header++] = c;
+            if (c == '\x01' || c == '\x03' || c == '\x04' || c == '\x05') color = c;
+        }
+        packet[header] = '\0';
+        C_SayText2(client, 0, packet);
+        offset = end;
+        while (offset < length && message[offset] == ' ') offset++;
+    }
 }
 
 int CountRealHumansInGame()
@@ -1771,38 +2054,9 @@ bool HasAnyRealClientNow()
     return hasHuman;
 }
 
-bool HasActiveHumanPlayer()
-{
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (IsHumanInGame(client) && !g_bHumanAfk[client])
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-bool HasOtherAliveActiveHumanSurvivor(int excludedClient)
-{
-    for (int client = 1; client <= MaxClients; client++)
-    {
-        if (client == excludedClient
-            || !IsHumanInGame(client)
-            || g_bHumanAfk[client]
-            || GetClientTeam(client) != TEAM_SURVIVOR
-            || !IsPlayerAlive(client))
-        {
-            continue;
-        }
-
-        return true;
-    }
-
-    return false;
-}
-
+// Keep the AFK state used by the plugin's spectator, idle and !join logic.
+// This setter intentionally does not touch sb_all_bot_game: that ConVar is
+// controlled exclusively by real-human connection presence and empty-room recovery.
 void SetHumanAfkState(int client, bool afk)
 {
     if (client < 1 || client > MaxClients || !IsConnectedHuman(client))
@@ -1811,47 +2065,19 @@ void SetHumanAfkState(int client, bool afk)
     }
 
     g_bHumanAfk[client] = afk;
-    UpdateAllBotGameForAfkState();
 }
 
-void UpdateAllBotGameForAfkState()
+void UpdateAllBotGameForHumanPresence()
 {
-    // Empty-room state is owned only by the repeating heartbeat. Never turn
-    // sb_all_bot_game on or off from an AFK/round refresh when there is no
-    // real human actually in-game.
-    if (CountRealHumansInGame() <= 0)
+    // AFK, team, alive/dead and loading states are irrelevant. Any connected
+    // real human keeps sb_all_bot_game enabled and cancels empty-room progress.
+    if (!HasAnyRealClientNow())
     {
         return;
     }
 
-    // Once the last alive active human Survivor dies, keep all-bot play on for
-    // the rest of that round. The real-human requirement above still applies.
-    if (g_bLastActiveSurvivorDeathOverride)
-    {
-        SetAllBotGame(true);
-        return;
-    }
-
-    // Manual AFK aliases and native/automatic idle ultimately update
-    // g_bHumanAfk. If at least one real human is still active, disable
-    // all-bot play; if every real human in-game is AFK/idle, enable it.
-    SetAllBotGame(!HasActiveHumanPlayer());
-}
-
-void QueueAllBotGameRefresh()
-{
-    CreateTimer(
-        0.1,
-        Timer_UpdateAllBotGameForAfkState,
-        _,
-        TIMER_FLAG_NO_MAPCHANGE
-    );
-}
-
-public Action Timer_UpdateAllBotGameForAfkState(Handle timer, any data)
-{
-    UpdateAllBotGameForAfkState();
-    return Plugin_Stop;
+    g_iEmptyServerChecks = 0;
+    SetAllBotGame(true);
 }
 
 void TryStartFirstHumanLobbyUnlockTimer()
@@ -1917,8 +2143,8 @@ public Action Timer_FirstHumanLobbyUnlock(Handle timer, any data)
 void EnsureEmptyServerRestoreTimer()
 {
     // One repeating heartbeat exists for the entire current map. It is not
-    // started/stopped based on player count. The callback decides whether there
-    // is any empty-server recovery work to do.
+    // started/stopped based on player count; recovery work is performed only
+    // while no real human is connected and sb_all_bot_game is already 1.
     if (g_hEmptyServerRestoreTimer != null)
     {
         return;
@@ -1952,17 +2178,18 @@ public Action Timer_RestoreEmptyServerState(Handle timer, any data)
         return Plugin_Stop;
     }
 
-    // The heartbeat always exists. While any real human is connected it does
-    // absolutely nothing.
+    // Any connected real human cancels empty-room progress and immediately
+    // restores all-bot play, including while that human is still loading.
     if (HasAnyRealClientNow())
     {
+        g_iEmptyServerChecks = 0;
+        SetAllBotGame(true);
         return Plugin_Continue;
     }
 
-    // Empty-server recovery is armed only by sb_all_bot_game=1. For example,
-    // the last-human disconnect explicitly sets it to 1. After final
-    // hibernation recovery sets it back to 0, this timer simply keeps running
-    // quietly and does nothing.
+    // Empty-server recovery is armed only by sb_all_bot_game=1. The last
+    // human disconnect explicitly sets it to 1. After the final hibernation
+    // step sets it back to 0, this timer remains alive but does no recovery work.
     if (!g_bHadAllBotGame
         || g_hAllBotGame == null
         || !g_hAllBotGame.BoolValue)
@@ -2073,16 +2300,20 @@ void SetLobbyConnectOnly(bool enabled, const char[] reason)
     }
 }
 
-void SetAllBotGameForEmptyRecovery()
+public void ConVar_AllBotGameChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
-    if (!g_bHadAllBotGame || g_hAllBotGame == null)
+    // If another plugin or the game turns this off while a real human is
+    // connected, immediately restore the required value.
+    if (StringToInt(newValue) == 0 && HasAnyRealClientNow())
     {
-        return;
+        g_iEmptyServerChecks = 0;
+        SetAllBotGame(true);
     }
 
-    if (!g_hAllBotGame.BoolValue)
+    if (g_bDebug)
     {
-        g_hAllBotGame.SetBool(true, true, false);
+        LogMessage("[RBS AFK TRACE] sb_all_bot_game changed %s -> %s; tracked_human=%d in_game_humans=%d",
+            oldValue, newValue, HasTrackedRealHuman(), CountRealHumansInGame());
     }
 }
 
@@ -2093,12 +2324,12 @@ void SetAllBotGame(bool enabled)
         return;
     }
 
-    // Global safety rule: sb_all_bot_game may become 1 only while at least one
-    // real human is actually in-game. Empty-room heartbeat is still allowed to
-    // turn it off after its staged recovery sequence.
-    if (enabled && CountRealHumansInGame() <= 0)
+    // A connected real human always wins over a request to disable all-bot
+    // play. The only normal false request is the final empty-map heartbeat.
+    if (!enabled && HasAnyRealClientNow())
     {
-        return;
+        g_iEmptyServerChecks = 0;
+        enabled = true;
     }
 
     if (g_hAllBotGame.BoolValue != enabled)
@@ -2114,15 +2345,13 @@ void ResetClientAfkState(int client)
         return;
     }
 
-    ResetAfkReturnCountdownState(client);
+    ClearPendingNativeJoin(client);
+    ResetTraceInput(client);
     g_bManualAfkUnlinkTimerActive[client] = false;
     g_fManualAfkUnlinkUntil[client] = 0.0;
     ClearSavedAfkMelee(client);
     g_iLastAfkBotUserId[client] = 0;
-    g_iPendingJoinBotUserId[client] = 0;
-    g_bPendingJoinAfterLock[client] = false;
-    g_bExecutingQueuedTakeover[client] = false;
-    g_sPendingJoinTarget[client][0] = '\0';
+    g_bExecutingTakeover[client] = false;
     g_fKeepDeadUntil[client] = 0.0;
     g_fSuppressSpectatorReminderUntil[client] = 0.0;
 }
@@ -2325,4 +2554,126 @@ bool IsSurvivorBot(int client)
         && IsFakeClient(client)
         && !IsClientInKickQueue(client)
         && GetClientTeam(client) == TEAM_SURVIVOR;
+}
+
+// Diagnostic helpers: server log only; no bot-selection or gameplay state changes.
+void ResetTraceInput(int client)
+{
+    g_iTraceButtons[client] = 0;
+    g_iTraceCmdNum[client] = 0;
+    g_fTraceInputTime[client] = 0.0;
+    g_bTraceInputSeen[client] = false;
+}
+
+public void OnPlayerRunCmdPre(int client, int buttons, int impulse, const float vel[3], const float angles[3], int weapon, int subtype, int cmdnum, int tickcount, int seed, const int mouse[2])
+{
+    if (!g_bDebug || !IsHumanInGame(client))
+    {
+        return;
+    }
+
+    bool changed = ((g_iTraceButtons[client] ^ buttons) & AFK_TRACE_INPUT_MASK) != 0;
+    g_iTraceButtons[client] = buttons;
+    g_iTraceCmdNum[client] = cmdnum;
+    g_fTraceInputTime[client] = GetGameTime();
+    g_bTraceInputSeen[client] = true;
+
+    // Only log relevant button edges in AFK/Spectator, not every user command.
+    if (changed && (g_bHumanAfk[client] || GetClientTeam(client) == TEAM_SPECTATOR))
+    {
+        TraceAfkInput(client, "AFK input changed");
+    }
+}
+
+void TraceAfkInput(int client, const char[] stage)
+{
+    if (!g_bDebug || !IsHumanInGame(client))
+    {
+        return;
+    }
+
+    int buttons = g_iTraceButtons[client];
+    float age = g_bTraceInputSeen[client] ? GetGameTime() - g_fTraceInputTime[client] : -1.0;
+    LogMessage("[RBS AFK TRACE] t=%.3f INPUT %s human_uid=%d team=%d afk=%d sampled=%d cmdnum=%d sample_age=%.3f buttons=%d attack=%d attack2=%d use=%d jump=%d",
+        GetGameTime(), stage, GetClientUserId(client), GetClientTeam(client), g_bHumanAfk[client],
+        g_bTraceInputSeen[client], g_iTraceCmdNum[client], age, buttons,
+        (buttons & IN_ATTACK) != 0, (buttons & IN_ATTACK2) != 0,
+        (buttons & IN_USE) != 0, (buttons & IN_JUMP) != 0);
+}
+
+void TraceAfkCommand(int client, const char[] stage, int args)
+{
+    if (!g_bDebug || !IsHumanInGame(client))
+    {
+        return;
+    }
+
+    char invokedCommand[32];
+    GetCmdArg(0, invokedCommand, sizeof(invokedCommand));
+    LogMessage("[RBS AFK TRACE] t=%.3f COMMAND %s human_uid=%d command=%s argc=%d reply_to_chat=%d team=%d afk=%d",
+        GetGameTime(), stage, GetClientUserId(client), invokedCommand, args,
+        GetCmdReplySource() == SM_REPLY_TO_CHAT, GetClientTeam(client), g_bHumanAfk[client]);
+    TraceAfkInput(client, stage);
+}
+
+void TraceAfkState(int client, const char[] stage)
+{
+    if (!g_bDebug || !IsHumanInGame(client))
+    {
+        return;
+    }
+
+    int observer = -1;
+    if (HasEntProp(client, Prop_Send, "m_hObserverTarget"))
+    {
+        observer = GetEntPropEnt(client, Prop_Send, "m_hObserverTarget");
+    }
+
+    int observerMode = -1;
+    if (HasEntProp(client, Prop_Send, "m_iObserverMode"))
+    {
+        observerMode = GetEntProp(client, Prop_Send, "m_iObserverMode");
+    }
+
+    int linked = FindBotLinkedToHuman(client);
+    int remembered = GetClientOfUserId(g_iLastAfkBotUserId[client]);
+    char humanCharacter[CHARACTER_NAME_LENGTH];
+    GetSurvivorCharacterName(client, humanCharacter, sizeof(humanCharacter));
+    LogMessage("[RBS AFK TRACE] t=%.3f %s human_uid=%d team=%d character=%s alive=%d idle=%d afk=%d remembered_uid=%d observer_mode=%d",
+        GetGameTime(), stage, GetClientUserId(client), GetClientTeam(client), humanCharacter, IsPlayerAlive(client),
+        L4D_IsPlayerIdle(client), g_bHumanAfk[client], g_iLastAfkBotUserId[client], observerMode);
+    TraceAfkCandidate(client, observer, "observer");
+    TraceAfkCandidate(client, linked, "linked");
+    TraceAfkCandidate(client, remembered, "remembered");
+}
+
+void TraceAfkCandidate(int client, int bot, const char[] stage)
+{
+    if (!g_bDebug || !IsHumanInGame(client))
+    {
+        return;
+    }
+
+    if (!IsSurvivorBot(bot))
+    {
+        LogMessage("[RBS AFK TRACE] %s human_uid=%d candidate=%d (not a valid Survivor bot)",
+            stage, GetClientUserId(client), bot);
+        return;
+    }
+
+    char character[CHARACTER_NAME_LENGTH];
+    GetSurvivorCharacterName(bot, character, sizeof(character));
+    int ownerUserId = -1;
+    int ownerIndex = -1;
+    if (HasEntProp(bot, Prop_Send, "m_humanSpectatorUserID"))
+    {
+        ownerUserId = GetEntProp(bot, Prop_Send, "m_humanSpectatorUserID");
+    }
+    if (HasEntProp(bot, Prop_Send, "m_humanSpectatorEntIndex"))
+    {
+        ownerIndex = GetEntProp(bot, Prop_Send, "m_humanSpectatorEntIndex");
+    }
+    LogMessage("[RBS AFK TRACE] %s human_uid=%d bot_uid=%d bot_index=%d character=%s alive=%d available=%d owner_uid=%d owner_index=%d",
+        stage, GetClientUserId(client), GetClientUserId(bot), bot, character, IsPlayerAlive(bot),
+        IsAvailableSurvivorBotForClient(bot, client), ownerUserId, ownerIndex);
 }

@@ -5,8 +5,10 @@
 #include <sdktools>
 #include <sdktools_tempents>
 #include <sdktools_tempents_stocks>
+#include <multicolors>
+#include <l4d2_rbs_tab>
 
-#define PL_VERSION                  "1.2.25"
+#define PL_VERSION                  "1.2.30"
 #define debug                       0
 
 #define SAVE_FOLDER                 "data/spraysaver"
@@ -16,12 +18,10 @@
 #define SCANNER_INTERVAL            10.0
 
 #define MIN_SPRAY_SAVE_BYTES        30720
-#define ALLOW_SPRAY_SPAM            1
 #define ENHANCED_SPRAYS             1
 #define ENHANCED_SPRAY_SOUND        1
 #define SOUND_SPRAY                 "player/sprayer.wav"
 
-#define KEEP_SPRAYS                 1
 #define BLOCK_ORIGINAL_SPRAY        0
 
 #define AUTO_FORCE_SPRAY            1
@@ -29,14 +29,30 @@
 #define AUTO_SPRAY_ACTIVE_WINDOW    3.0
 #define BLOCK_AUTO_SPRAY_DECAL      1
 
+#define SPRAY_ENABLED_PREFERENCE    "spray_enabled"
+#define SPRAY_SPAM_PREFERENCE       "spray_spam"
+#define SPRAY_KEEP_PREFERENCE       "spray_keep"
+#define SPRAY_MARK_PREFERENCE       "spray_mark"
+
 #define MAX_DECAL_RECORDS           512
 #define MAX_DECAL_PATH              128
+#define MAX_WORLD_DECAL_COOLDOWN_SECONDS 60
+#define BLOCKED_SPRAY_CHAT_COOLDOWN  10.0
+#define BLOCKED_SPRAY_DENIED_SOUND    "ambient/alarms/klaxon1.wav"
+
+// 1.2.30: Play the same private nonmember-denial klaxon used by RBS TAB when
+//         a nonmember attempts to spray; precache on plugin/map start.
+// 1.2.29: Add localized, member-aware notices when player sprays are blocked.
+//         Match Vocalize: show a hint on every attempt and throttle chat to 10 seconds.
+// 1.2.28: Integrate spray_enabled, spray_spam, spray_keep and spray_mark from RBS TAB.
+//         Remove compile-time spray spam/keep switches; preserve automatic cache retrieval.
 
 public Plugin myinfo =
 {
-    name    = "l4d2_rbs_spray",
-    author  = "ribs",
-    version = PL_VERSION,
+    name        = "l4d2_rbs_spray",
+    author      = "ribs",
+    description = "",
+    version     = PL_VERSION,
     url     = ""
 };
 
@@ -55,6 +71,12 @@ char g_sSaveDir[PLATFORM_MAX_PATH];
 bool g_bRecentSave[MAXPLAYERS + 1];
 bool g_bAutoSprayActive[MAXPLAYERS + 1];
 float g_fNextAutoSprayAllowed[MAXPLAYERS + 1];
+float g_fNextBlockedSprayChatAt[MAXPLAYERS + 1];
+
+float g_fNextWorldDecalAllowed[MAXPLAYERS + 1];
+int g_iWorldDecalCount[MAXPLAYERS + 1];
+int g_iWorldDecalFibPrevious[MAXPLAYERS + 1];
+int g_iWorldDecalFibCurrent[MAXPLAYERS + 1];
 
 float g_Origin[MAX_DECAL_RECORDS][3];
 int g_DecalIndex[MAX_DECAL_RECORDS];
@@ -80,11 +102,19 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
         return APLRes_SilentFailure;
     }
 
+    // TAB controls all player-facing spray permissions and options.
+    // Keep this native optional so the plugin can load before TAB; without
+    // TAB, preference reads fail closed and player sprays remain disabled.
+    MarkNativeAsOptional("RBS_TAB_GetPreference");
+
     return APLRes_Success;
 }
 
 public void OnPluginStart()
 {
+    LoadTranslations("l4d2_rbs_spray.phrases");
+    PrecacheSound(BLOCKED_SPRAY_DENIED_SOUND, true);
+
     BuildPath(Path_SM, g_sSaveDir, sizeof(g_sSaveDir), SAVE_FOLDER);
 
     DebugPrint("OnPluginStart version=%s debug=%d", PL_VERSION, debug);
@@ -93,8 +123,8 @@ public void OnPluginStart()
     ClearRecords();
     ResetPlayerState();
 
-    // Notify cooperating plugins only after keep_sprays has confirmed that the
-    // decal came from a real player spray rather than the automatic cache scan.
+    // Cooperating plugins receive this forward only for real player sprays
+    // when spray_mark is enabled; automatic cache scans never dispatch it.
     g_hPlayerSprayForward = new GlobalForward(
         "L4D2_OnPlayerSpray",
         ET_Ignore,
@@ -122,6 +152,7 @@ public void OnPluginEnd()
 
 public void OnMapStart()
 {
+    PrecacheSound(BLOCKED_SPRAY_DENIED_SOUND, true);
     DebugPrint("OnMapStart fired.");
 
 #if ENHANCED_SPRAYS && ENHANCED_SPRAY_SOUND
@@ -150,6 +181,8 @@ public void OnClientDisconnect(int client)
     g_bRecentSave[client] = false;
     g_bAutoSprayActive[client] = false;
     g_fNextAutoSprayAllowed[client] = 0.0;
+    g_fNextBlockedSprayChatAt[client] = 0.0;
+    ResetWorldDecalCooldown(client);
     g_PlayerLogoIndex[client] = -1;
 
     DebugPrint("OnClientDisconnect cleanup client=%d", client);
@@ -307,6 +340,143 @@ SpraySaveResult ScanClientSpray(int client)
     return SaveClientSpray(client, spray);
 }
 
+bool GetSprayPreferenceValue(int client, const char[] preference, char[] value, int maxlen)
+{
+    value[0] = '\0';
+
+    if (!IsRealClient(client)
+        || GetFeatureStatus(FeatureType_Native, "RBS_TAB_GetPreference") != FeatureStatus_Available)
+    {
+        return false;
+    }
+
+    return RBS_TAB_GetPreference(client, preference, value, maxlen);
+}
+
+bool GetSprayPreference(int client, const char[] preference)
+{
+    char value[16];
+
+    if (!GetSprayPreferenceValue(client, preference, value, sizeof(value)))
+    {
+        return false;
+    }
+
+    return StrEqual(value, "1", false)
+        || StrEqual(value, "true", false)
+        || StrEqual(value, "on", false);
+}
+
+// A present TAB preference confirms member access even when its value is OFF.
+// Missing preferences, nonmembers and an unavailable TAB native fail closed.
+bool HasSprayMemberPreferences(int client)
+{
+    if (!IsRealClient(client))
+    {
+        return false;
+    }
+
+    char value[16];
+    return GetSprayPreferenceValue(client, SPRAY_ENABLED_PREFERENCE, value, sizeof(value))
+        || GetSprayPreferenceValue(client, SPRAY_SPAM_PREFERENCE, value, sizeof(value))
+        || GetSprayPreferenceValue(client, SPRAY_KEEP_PREFERENCE, value, sizeof(value))
+        || GetSprayPreferenceValue(client, SPRAY_MARK_PREFERENCE, value, sizeof(value));
+}
+
+void PlayBlockedSprayDeniedSound(int client, bool isMember)
+{
+    if (!IsRealClient(client) || isMember)
+    {
+        return;
+    }
+
+    // Match RBS TAB: a private klaxon for each denied nonmember action.
+    EmitSoundToClient(
+        client,
+        BLOCKED_SPRAY_DENIED_SOUND,
+        SOUND_FROM_PLAYER,
+        SNDCHAN_ITEM,
+        SNDLEVEL_NORMAL
+    );
+}
+
+void NotifyBlockedSpray(int client)
+{
+    if (!IsRealClient(client))
+    {
+        return;
+    }
+
+    bool isMember = HasSprayMemberPreferences(client);
+    PlayBlockedSprayDeniedSound(client, isMember);
+
+    char hint[192];
+    if (isMember)
+    {
+        FormatEx(hint, sizeof(hint), "%T", "Spray_Disabled_Hint", client);
+    }
+    else
+    {
+        FormatEx(hint, sizeof(hint), "%T", "Spray_MemberRequired", client);
+    }
+    PrintHintText(client, "%s", hint);
+
+    // Only chat messages are throttled; the private hint appears on every
+    // blocked attempt, matching the RBS Vocalize notification behavior.
+    float now = GetGameTime();
+    if (g_fNextBlockedSprayChatAt[client] > now)
+    {
+        return;
+    }
+
+    g_fNextBlockedSprayChatAt[client] = now + BLOCKED_SPRAY_CHAT_COOLDOWN;
+
+    char message[192];
+    if (isMember)
+    {
+        FormatEx(message, sizeof(message), "%T", "Spray_Disabled", client);
+        CPrintToChatEx(
+            client,
+            client,
+            "{olive}[RBS SPRAY]{default} %s",
+            message
+        );
+
+        FormatEx(message, sizeof(message), "%T", "Spray_Disabled_ChatHelp", client);
+        CPrintToChatEx(
+            client,
+            client,
+            "{olive}[RBS SPRAY]{default} %s",
+            message
+        );
+        return;
+    }
+
+    FormatEx(message, sizeof(message), "%T", "Spray_MemberRequiredChat", client);
+    CPrintToChatEx(
+        client,
+        client,
+        "{olive}[RBS SPRAY]{default} %s",
+        message
+    );
+
+    FormatEx(message, sizeof(message), "%T", "Spray_JoinGroupInstructions", client);
+    CPrintToChatEx(
+        client,
+        client,
+        "{olive}[RBS SPRAY]{default} %s",
+        message
+    );
+
+    FormatEx(message, sizeof(message), "%T", "Spray_GroupCheckInstructions", client);
+    CPrintToChatEx(
+        client,
+        client,
+        "{olive}[RBS SPRAY]{default} %s",
+        message
+    );
+}
+
 public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float velocity[3], float angles[3], int &weapon)
 {
 #if !ENHANCED_SPRAYS
@@ -322,6 +492,25 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float veloc
         return Plugin_Continue;
     }
 
+    // The scanner's fake impulse is internal cache retrieval, not a player spray.
+    bool autoSpray = g_bAutoSprayActive[client];
+
+    if (!autoSpray && !GetSprayPreference(client, SPRAY_ENABLED_PREFERENCE))
+    {
+        DebugPrint("player spray blocked for %N: spray_enabled is OFF or unavailable.", client);
+        NotifyBlockedSpray(client);
+        impulse = 0;
+        return Plugin_Changed;
+    }
+
+    // With spam disabled, let the game handle the impulse and its normal cooldown.
+    // The Player Decal hook below still applies keep/mark preferences to that spray.
+    if (!autoSpray && !GetSprayPreference(client, SPRAY_SPAM_PREFERENCE))
+    {
+        DebugPrint("normal engine spray path for %N: spray_spam is OFF.", client);
+        return Plugin_Continue;
+    }
+
     float hitPosition[3];
 
     if (!GetPlayerEyeViewPoint(client, hitPosition))
@@ -331,7 +520,14 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float veloc
         return Plugin_Handled;
     }
 
-    ResetClientSprayCooldown(client, "enhanced_spray");
+    if (autoSpray)
+    {
+        ForceResetClientSprayCooldown(client, "auto_enhanced_spray");
+    }
+    else
+    {
+        ResetClientSprayCooldown(client, "enhanced_spray");
+    }
 
     TE_Start("Player Decal");
     TE_WriteVector("m_vecOrigin", hitPosition);
@@ -346,9 +542,10 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float veloc
 #endif
 
     DebugPrint(
-        "enhanced spray fired for %N alive=%d origin=(%.1f %.1f %.1f)",
+        "enhanced spray fired for %N alive=%d auto=%d origin=(%.1f %.1f %.1f)",
         client,
         IsPlayerAlive(client),
+        autoSpray,
         hitPosition[0],
         hitPosition[1],
         hitPosition[2]
@@ -399,8 +596,8 @@ public Action OnPlayerDecal(const char[] teName, const int[] clients, int client
         return Plugin_Continue;
     }
 
-    ResetClientSprayCooldown(client, "player_decal");
-
+    // Preserve the automatic spray scanner: its temporary decal is used only
+    // to retrieve/save the player's cached logo and must never be broadcast.
     if (g_bAutoSprayActive[client])
     {
         g_bAutoSprayActive[client] = false;
@@ -433,42 +630,68 @@ public Action OnPlayerDecal(const char[] teName, const int[] clients, int client
 #endif
     }
 
-    NotifyPlayerSpray(client);
+    // Defense in depth: block the Player Decal temp entity itself, matching
+    // the interception mechanism used by Spray Exploit Fixer.
+    if (!GetSprayPreference(client, SPRAY_ENABLED_PREFERENCE))
+    {
+        DebugPrint("Player Decal blocked for %N: spray_enabled is OFF or unavailable.", client);
+        NotifyBlockedSpray(client);
+        return Plugin_Handled;
+    }
+
+    ResetClientSprayCooldown(client, "player_decal");
+
+    if (GetSprayPreference(client, SPRAY_MARK_PREFERENCE))
+    {
+        NotifyPlayerSpray(client);
+    }
+
     SaveClientSprayIfNeeded(client);
 
-#if KEEP_SPRAYS
-    float origin[3];
-    TE_ReadVector("m_vecOrigin", origin);
-
-    char path[MAX_DECAL_PATH];
-    BuildPlayerLogoPath(client, path, sizeof(path));
-
-    int decalIndex = g_PlayerLogoIndex[client];
-
-    if (decalIndex < 0)
+    if (GetSprayPreference(client, SPRAY_KEEP_PREFERENCE))
     {
-        decalIndex = PrecacheDecal(path, true);
-        g_PlayerLogoIndex[client] = decalIndex;
+        float origin[3];
+        TE_ReadVector("m_vecOrigin", origin);
 
-        DebugPrint("spray precache player=%N path='%s' index=%d", client, path, decalIndex);
+        char path[MAX_DECAL_PATH];
+        BuildPlayerLogoPath(client, path, sizeof(path));
+
+        int decalIndex = g_PlayerLogoIndex[client];
+
+        if (decalIndex < 0)
+        {
+            decalIndex = PrecacheDecal(path, true);
+            g_PlayerLogoIndex[client] = decalIndex;
+
+            DebugPrint("spray precache player=%N path='%s' index=%d", client, path, decalIndex);
+        }
+
+        if (decalIndex >= 0)
+        {
+            if (CanPaintWorldDecal(client))
+            {
+                SaveDecalRecord(origin, decalIndex);
+                PaintWorldDecal(origin, decalIndex);
+                RegisterWorldDecal(client);
+
+                DebugPrint(
+                    "kept spray player=%N origin=(%.1f %.1f %.1f) index=%d",
+                    client,
+                    origin[0],
+                    origin[1],
+                    origin[2],
+                    decalIndex
+                );
+            }
+            else
+            {
+                DebugPrint(
+                    "persistent world decal blocked by Fibonacci cooldown for %N",
+                    client
+                );
+            }
+        }
     }
-
-    SaveDecalRecord(origin, decalIndex);
-
-    if (decalIndex >= 0)
-    {
-        PaintWorldDecal(origin, decalIndex);
-
-        DebugPrint(
-            "kept spray player=%N origin=(%.1f %.1f %.1f) index=%d",
-            client,
-            origin[0],
-            origin[1],
-            origin[2],
-            decalIndex
-        );
-    }
-#endif
 
 #if BLOCK_ORIGINAL_SPRAY
     return Plugin_Handled;
@@ -570,7 +793,7 @@ bool TryAutoSprayClient(int client)
     g_bAutoSprayActive[client] = true;
     g_fNextAutoSprayAllowed[client] = now + AUTO_SPRAY_RETRY_SECONDS;
 
-    ResetClientSprayCooldown(client, "auto_before_impulse");
+    ForceResetClientSprayCooldown(client, "auto_before_impulse");
 
     DebugPrint("auto spray command sent to %N", client);
 
@@ -816,6 +1039,8 @@ void ResetPlayerState()
         g_bRecentSave[i] = false;
         g_bAutoSprayActive[i] = false;
         g_fNextAutoSprayAllowed[i] = 0.0;
+        g_fNextBlockedSprayChatAt[i] = 0.0;
+        ResetWorldDecalCooldown(i);
         g_PlayerLogoIndex[i] = -1;
     }
 
@@ -824,7 +1049,6 @@ void ResetPlayerState()
 
 void SetupSpraySpamSupport()
 {
-#if ALLOW_SPRAY_SPAM
     g_iNextDecalTimeOffset = FindSendPropInfo("CBasePlayer", "m_flNextDecalTime");
 
     if (g_iNextDecalTimeOffset < 0)
@@ -834,20 +1058,16 @@ void SetupSpraySpamSupport()
 
     if (g_iNextDecalTimeOffset >= 0)
     {
-        DebugPrint("spray spam enabled. m_flNextDecalTime offset=%d", g_iNextDecalTimeOffset);
+        DebugPrint("spray spam support ready. m_flNextDecalTime offset=%d", g_iNextDecalTimeOffset);
     }
     else
     {
         DebugPrint("spray spam requested, but m_flNextDecalTime offset was not found.");
     }
-#else
-    DebugPrint("spray spam disabled.");
-#endif
 }
 
 void ResetAllSprayCooldowns(const char[] reason)
 {
-#if ALLOW_SPRAY_SPAM
     for (int client = 1; client <= MaxClients; client++)
     {
         if (IsRealClient(client))
@@ -855,14 +1075,20 @@ void ResetAllSprayCooldowns(const char[] reason)
             ResetClientSprayCooldown(client, reason);
         }
     }
-#endif
 }
 
 bool ResetClientSprayCooldown(int client, const char[] reason)
 {
-#if !ALLOW_SPRAY_SPAM
-    return false;
-#else
+    if (!GetSprayPreference(client, SPRAY_SPAM_PREFERENCE))
+    {
+        return false;
+    }
+
+    return ForceResetClientSprayCooldown(client, reason);
+}
+
+bool ForceResetClientSprayCooldown(int client, const char[] reason)
+{
     if (!IsRealClient(client))
     {
         return false;
@@ -891,7 +1117,6 @@ bool ResetClientSprayCooldown(int client, const char[] reason)
     DebugPrint("spray cooldown reset for %N reason=%s offset=%d", client, reason, offset);
 
     return true;
-#endif
 }
 
 void BuildPlayerLogoPath(int client, char[] buffer, int maxlen)
@@ -901,7 +1126,6 @@ void BuildPlayerLogoPath(int client, char[] buffer, int maxlen)
 
 void PrecacheClientLogo(int client, const char[] reason)
 {
-#if KEEP_SPRAYS
     char path[MAX_DECAL_PATH];
 
     BuildPlayerLogoPath(client, path, sizeof(path));
@@ -910,7 +1134,74 @@ void PrecacheClientLogo(int client, const char[] reason)
     g_PlayerLogoIndex[client] = index;
 
     DebugPrint("precache reason=%s player=%N path='%s' index=%d", reason, client, path, index);
-#endif
+}
+
+void ResetWorldDecalCooldown(int client)
+{
+    if (client < 0 || client > MaxClients)
+    {
+        return;
+    }
+
+    g_fNextWorldDecalAllowed[client] = 0.0;
+    g_iWorldDecalCount[client] = 0;
+    g_iWorldDecalFibPrevious[client] = 0;
+    g_iWorldDecalFibCurrent[client] = 1;
+}
+
+bool CanPaintWorldDecal(int client)
+{
+    float now = GetGameTime();
+    float nextAllowed = g_fNextWorldDecalAllowed[client];
+
+    if (now < nextAllowed)
+    {
+        DebugPrint(
+            "world decal blocked for %N remaining=%.2f seconds count=%d",
+            client,
+            nextAllowed - now,
+            g_iWorldDecalCount[client]
+        );
+
+        return false;
+    }
+
+    return true;
+}
+
+void RegisterWorldDecal(int client)
+{
+    // This is called only after PaintWorldDecal() has been sent.
+    // Ordinary spray attempts during cooldown never advance this state.
+    int cooldownSeconds = g_iWorldDecalFibCurrent[client];
+
+    if (cooldownSeconds < 1)
+    {
+        cooldownSeconds = 1;
+    }
+
+    g_iWorldDecalCount[client]++;
+    g_fNextWorldDecalAllowed[client] = GetGameTime() + float(cooldownSeconds);
+
+    // Advance the Fibonacci interval only for a successfully painted World Decal:
+    // 1, 1, 2, 3, 5, 8, 13...
+    int nextFib = g_iWorldDecalFibPrevious[client] + g_iWorldDecalFibCurrent[client];
+
+    if (nextFib > MAX_WORLD_DECAL_COOLDOWN_SECONDS)
+    {
+        nextFib = MAX_WORLD_DECAL_COOLDOWN_SECONDS;
+    }
+
+    g_iWorldDecalFibPrevious[client] = g_iWorldDecalFibCurrent[client];
+    g_iWorldDecalFibCurrent[client] = nextFib;
+
+    DebugPrint(
+        "world decal registered player=%N count=%d cooldown=%.0f nextCooldown=%d",
+        client,
+        g_iWorldDecalCount[client],
+        float(cooldownSeconds),
+        nextFib
+    );
 }
 
 void SaveDecalRecord(const float origin[3], int decalIndex)

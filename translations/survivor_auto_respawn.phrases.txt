@@ -1,0 +1,26 @@
+"Phrases"
+{
+	"respawn_waiting"
+	{
+		"#format"	"{1:d}"
+		"en"		"auto respawn in {1}s"
+		"pt"		"renascimento automático em {1}s"
+		"pt-br"		"renascimento automático em {1}s"
+		"chi"		"{1} 秒后自动复活"
+	}
+	"respawn_waiting_danger_zone"
+	{
+		"#format"	"{1:d}"
+		"en"		"all players are in danger zones, can't respawn, respawn time left {1}s"
+		"pt"		"todos os jogadores estão em zonas de perigo, não é possível renascer, tempo restante para renascer: {1}s"
+		"pt-br"		"todos os jogadores estão em zonas de perigo, não é possível renascer, tempo restante para renascer: {1}s"
+		"chi"		"当前所有玩家均处于危险区域，暂无法复活，复活剩余时间 {1} 秒"
+	}
+	"respawn_gameover"
+	{
+		"en"		"game is over, can't auto respawn"
+		"pt"		"o jogo acabou, não é possível renascer automaticamente"
+		"pt-br"		"o jogo acabou, não é possível renascer automaticamente"
+		"chi"		"当前游戏已结束，无法再自动复活"
+	}
+}

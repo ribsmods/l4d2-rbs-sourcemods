@@ -31,7 +31,7 @@
 #include <sdkhooks>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION "1.14"
+#define PLUGIN_VERSION "1.15"
 #define TEAM_SURVIVOR 2
 #define GRENADE_EXPLOIT_WINDOW 0.5
 #define FAST_MELEE_SWING_INTERVAL 0.92
@@ -83,7 +83,7 @@ bool g_bTankDamageHooked[MAXPLAYERS + 1];
 bool g_bTankProtectionStarted[MAXPLAYERS + 1];
 float g_fTankImmuneUntil[MAXPLAYERS + 1];
 
-float g_fWitchDamageCooldownUntil = 0.0;
+float g_fWitchDamageCooldownUntil[RBS_MAX_EDICTS];
 
 public void OnPluginStart()
 {
@@ -131,6 +131,12 @@ public void OnPluginStart()
                 EnsureWeaponSwitchHook(client);
             }
         }
+    }
+
+    int witch = -1;
+    while ((witch = FindEntityByClassname(witch, "witch")) != -1)
+    {
+        EnsureWitchDamageHook(witch);
     }
 }
 
@@ -588,9 +594,21 @@ float GetSurvivorTempHealth(int client)
 
 
 
+bool IsWitch(int entity)
+{
+    if (entity <= MaxClients || entity >= RBS_MAX_EDICTS || !IsValidEntity(entity))
+    {
+        return false;
+    }
+
+    char classname[32];
+    GetEntityClassname(entity, classname, sizeof(classname));
+    return StrEqual(classname, "witch");
+}
+
 void EnsureWitchDamageHook(int witch)
 {
-    if (witch < 1 || witch > MaxClients || !IsClientInGame(witch))
+    if (!IsWitch(witch))
     {
         return;
     }
@@ -616,22 +634,23 @@ public Action OnNoFunWitchTakeDamage(
 
     float now = GetGameTime();
 
-    if (now < g_fWitchDamageCooldownUntil)
+    if (now < g_fWitchDamageCooldownUntil[victim])
     {
         damage = 0.0;
         return Plugin_Changed;
     }
 
-    g_fWitchDamageCooldownUntil = now + BOSS_PROTECTION_SECONDS;
+    g_fWitchDamageCooldownUntil[victim] = now + BOSS_PROTECTION_SECONDS;
 
     return Plugin_Continue;
 }
 
 public void Event_WitchSpawn(Event event, const char[] name, bool dontBroadcast)
 {
-    int witch = GetClientOfUserId(event.GetInt("userid"));
-    if (witch > 0)
+    int witch = event.GetInt("witchid");
+    if (IsWitch(witch))
     {
+        g_fWitchDamageCooldownUntil[witch] = 0.0;
         EnsureWitchDamageHook(witch);
     }
 }
@@ -643,12 +662,20 @@ public void Event_WitchHarasserSet(Event event, const char[] name, bool dontBroa
         return;
     }
 
-    g_fWitchDamageCooldownUntil = GetGameTime() + BOSS_PROTECTION_SECONDS;
+    int witch = event.GetInt("witchid");
+    if (IsWitch(witch))
+    {
+        g_fWitchDamageCooldownUntil[witch] = GetGameTime() + BOSS_PROTECTION_SECONDS;
+    }
 }
 
 public void Event_WitchKilled(Event event, const char[] name, bool dontBroadcast)
 {
-    g_fWitchDamageCooldownUntil = 0.0;
+    int witch = event.GetInt("witchid");
+    if (witch > MaxClients && witch < RBS_MAX_EDICTS)
+    {
+        g_fWitchDamageCooldownUntil[witch] = 0.0;
+    }
 }
 
 void EnsureTankDamageHook(int client)
@@ -718,7 +745,7 @@ public Action OnNoFunTankTakeDamage(
 
 public Action L4D2_OnStagger(int client, int source)
 {
-    if (IsTankClient(client) || IsWitch(client))
+    if (IsTankClient(client))
     {
         return Plugin_Handled;
     }

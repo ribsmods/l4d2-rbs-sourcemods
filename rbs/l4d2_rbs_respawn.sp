@@ -1,7 +1,28 @@
 /**
  * l4d2_rbs_respawn
- * Version 1.0.21
+ * Version 1.0.24
  * Author: ribs
+ *
+ * 1.0.24
+ * - Add 10 seconds of post-respawn damage immunity, matching Vocalize's
+ *   teleport protection against human Survivor bullet and melee damage.
+ * - Apply the protection to the respawned Survivor (human or bot), without
+ *   blocking infected damage or other damage types.
+ *
+ * 1.0.23
+ * - Move the respawn countdown hints into l4d2_rbs_respawn.phrases.txt.
+ * - Support all 12 RBS languages through SourceMod client translations.
+ * - Preserve singular/plural hints, countdown sound and respawn behavior.
+ *
+ * 1.0.22
+ * - Add l4d2_rbs_respawn_always_on (default 1) in the generated plugin CFG.
+ * - With the override off, read afterhours_respawn directly from RBS TAB;
+ *   missing or unavailable preferences disable respawn for that Survivor.
+ * - Check eligibility on death, countdown, identity timer, watchdog and
+ *   immediately before respawn. Never revive an unrelated bot in TAB mode.
+ * - Do not strip weapons on unmanaged deaths. Preserve restoration of
+ *   weapons already captured by a managed death, even if eligibility ends.
+ * - Preserve existing game-mode restrictions, wipe protection and timings.
  *
  * 1.0.21
  * - Added a global 60-second respawn watchdog (2x the normal 30-second delay).
@@ -116,8 +137,10 @@
 #include <sdktools>
 #include <sdkhooks>
 #include <left4dhooks>
+#include <l4d2_rbs_tab>
 
-#define PLUGIN_VERSION "1.0.21"
+#define PLUGIN_VERSION "1.0.24"
+#define AFTERHOURS_RESPAWN_PREFERENCE_KEY "afterhours_respawn"
 
 #define TEAM_SURVIVOR 2
 #define SOUND_COUNTDOWN "buttons/blip1.wav"
@@ -136,13 +159,13 @@
 #define DISCONNECT_TRANSFER_INTERVAL 0.2
 #define DISCONNECT_TRANSFER_TIMEOUT 5.0
 
+#define RESPAWN_TELEPORT_DAMAGE_IMMUNITY 10.0
+#define RESPAWN_DAMAGE_SLASH_FLAG (1 << 2)
+#define RESPAWN_DAMAGE_BUCKSHOT_FLAG (1 << 29)
+#define RESPAWN_DAMAGE_CLUB_FLAG (1 << 7)
+
 #define WEAPON_CLASS_LENGTH 64
 #define MELEE_SCRIPT_LENGTH 64
-
-#define LANG_ENGLISH 0
-#define LANG_SPANISH 1
-#define LANG_PORTUGUESE_BR 2
-#define LANG_COUNT 3
 
 #define MAX_SURVIVOR_CHARACTERS 8
 
@@ -156,6 +179,7 @@ public Plugin myinfo =
 };
 
 bool g_bModeAllowed;
+ConVar g_hRespawnAlwaysOn;
 
 bool g_bRespawnPending[MAXPLAYERS + 1];
 bool g_bGlobalDeadFlag[MAXPLAYERS + 1];
@@ -182,6 +206,7 @@ int g_iDeathModelIndex[MAXPLAYERS + 1];
 float g_fDeathOrigin[MAXPLAYERS + 1][3];
 bool g_bHasDeathOrigin[MAXPLAYERS + 1];
 bool g_bWeaponHooksInstalled[MAXPLAYERS + 1];
+float g_fRespawnDamageImmunityUntil[MAXPLAYERS + 1];
 
 float g_fLastSafePosition[MAXPLAYERS + 1][3];
 bool g_bHasLastSafePosition[MAXPLAYERS + 1];
@@ -213,20 +238,6 @@ int g_iDisconnectedDeathModelIndex[MAXPLAYERS + 1];
 float g_fDisconnectedDeathOrigin[MAXPLAYERS + 1][3];
 bool g_bDisconnectedHasDeathOrigin[MAXPLAYERS + 1];
 
-char g_sHintCountdown[LANG_COUNT][64] =
-{
-    "Respawning in %d seconds...",
-    "Reapareciendo en %d segundos...",
-    "Renascendo em %d segundos..."
-};
-
-char g_sHintCountdownOne[LANG_COUNT][64] =
-{
-    "Respawning in 1 second...",
-    "Reapareciendo en 1 segundo...",
-    "Renascendo em 1 segundo..."
-};
-
 public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errorMax)
 {
     if (GetEngineVersion() != Engine_Left4Dead2)
@@ -235,11 +246,22 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int errorMa
         return APLRes_SilentFailure;
     }
 
+    MarkNativeAsOptional("RBS_TAB_GetPreference");
     return APLRes_Success;
 }
 
 public void OnPluginStart()
 {
+    LoadTranslations("l4d2_rbs_respawn.phrases");
+
+    g_hRespawnAlwaysOn = CreateConVar(
+        "l4d2_rbs_respawn_always_on",
+        "1",
+        "1 = respawn all Survivors; 0 = require the TAB afterhours_respawn preference.",
+        FCVAR_NONE, true, 0.0, true, 1.0
+    );
+    AutoExecConfig(true, "l4d2_rbs_respawn");
+
     HookEvent("player_death", Event_PlayerDeath, EventHookMode_Pre);
     HookEvent("player_spawn", Event_PlayerSpawn, EventHookMode_Post);
     HookEvent("survivor_rescued", Event_SurvivorRescued, EventHookMode_Post);
@@ -378,6 +400,7 @@ void HookClientWeaponEvents(int client)
 
     SDKHook(client, SDKHook_WeaponEquipPost, OnWeaponEquipPost);
     SDKHook(client, SDKHook_WeaponDropPost, OnWeaponDropPost);
+    SDKHook(client, SDKHook_OnTakeDamage, OnRespawnTakeDamage);
     g_bWeaponHooksInstalled[client] = true;
 }
 
@@ -440,7 +463,10 @@ public Action Timer_CheckDroppedPrimary(Handle timer, DataPack pack)
         return Plugin_Stop;
     }
 
-    if (!IsPlayerAlive(client) || GetClientHealth(client) <= 0)
+    // Only a death processed by Event_PlayerDeath may remove its dropped gun.
+    // A preference change after capture must not leave a duplicate on the ground.
+    if (g_bModeAllowed && g_bHasDeathOrigin[client]
+        && (!IsPlayerAlive(client) || GetClientHealth(client) <= 0))
     {
         RemoveEntity(weapon);
     }
@@ -467,6 +493,39 @@ void RefreshModeState()
     {
         ResetAllRespawns();
     }
+}
+
+// TAB owns membership, preference persistence and the After Hours window.
+// The global override does not depend on TAB being installed or loaded.
+bool IsRespawnEnabled(int client)
+{
+    if (!g_bModeAllowed || !IsSurvivorClient(client))
+    {
+        return false;
+    }
+
+    if (g_hRespawnAlwaysOn.BoolValue)
+    {
+        return true;
+    }
+
+    if (GetFeatureStatus(FeatureType_Native, "RBS_TAB_GetPreference") != FeatureStatus_Available)
+    {
+        return false;
+    }
+
+    char value[8];
+    return RBS_TAB_GetPreference(client, AFTERHOURS_RESPAWN_PREFERENCE_KEY, value, sizeof(value))
+        && StrEqual(value, "1");
+}
+
+// Cancel a pending revive, not the loadout of a previously managed death.
+// A normal rescue must still restore weapons that this plugin already removed.
+void CancelIneligibleRespawn(int client)
+{
+    ClearIndependentRespawnToken(GetSurvivorCharacterIndex(client), g_iRespawnTimerToken[client]);
+    ResetRespawnState(client);
+    g_bGlobalDeadFlag[client] = false;
 }
 
 bool IsAllowedGameMode()
@@ -509,6 +568,16 @@ public void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast
     int client = GetClientOfUserId(event.GetInt("userid"));
     if (!IsSurvivorClient(client))
     {
+        return;
+    }
+
+    if (!IsRespawnEnabled(client))
+    {
+        CancelIneligibleRespawn(client);
+        ClearDeathWeapons(client);
+        g_iTrackedCorpseRef[client] = INVALID_ENT_REFERENCE;
+        g_iDeathModelIndex[client] = 0;
+        g_bHasDeathOrigin[client] = false;
         return;
     }
 
@@ -606,7 +675,7 @@ public void Event_DeadSurvivorVisible(Event event, const char[] name, bool dontB
 
     // If the survivor has already been respawned or rescued, remove the stale
     // body immediately, matching the behavior of established respawn plugins.
-    if (IsPlayerAlive(client))
+    if (IsPlayerAlive(client) && (IsRespawnEnabled(client) || g_bHasDeathOrigin[client]))
     {
         AcceptEntityInput(corpse, "Kill");
         g_iTrackedCorpseRef[client] = INVALID_ENT_REFERENCE;
@@ -683,7 +752,7 @@ public void Event_BotPlayerReplace(Event event, const char[] name, bool dontBroa
     // replacement paths can leave the player without the restored death
     // loadout. Freeze the bot's current weapons before moving the state, then
     // TransferClientState queues the same loadout for the human.
-    if (IsAliveSurvivor(bot))
+    if (IsAliveSurvivor(bot) && IsRespawnEnabled(player))
     {
         TrackWeapons(bot);
         SnapshotDeathWeapons(bot);
@@ -806,7 +875,20 @@ public Action Timer_IndependentRespawn(Handle timer, DataPack pack)
     // Prefer the dead Survivor bot that inherited this timer's state.
     int client = FindLinkedDeadSurvivorBot(token);
 
-    if (client == 0)
+    if (client == 0 && !g_hRespawnAlwaysOn.BoolValue)
+    {
+        for (int candidate = 1; candidate <= MaxClients; candidate++)
+        {
+            if (IsSurvivorClient(candidate) && g_iRespawnTimerToken[candidate] == token)
+            {
+                client = candidate;
+                matchingSurvivorAlive = IsPlayerAlive(candidate);
+                break;
+            }
+        }
+    }
+
+    if (client == 0 && g_hRespawnAlwaysOn.BoolValue)
     {
         client = FindIndependentRespawnClient(
             token,
@@ -818,7 +900,7 @@ public Action Timer_IndependentRespawn(Handle timer, DataPack pack)
         );
     }
 
-    if (client == 0)
+    if (client == 0 && g_hRespawnAlwaysOn.BoolValue)
     {
         // If AFK/disconnect replacement lost every identity marker, revive any
         // dead Survivor bot rather than allowing the timer to expire.
@@ -827,6 +909,12 @@ public Action Timer_IndependentRespawn(Handle timer, DataPack pack)
 
     if (client == 0)
     {
+        if (!g_hRespawnAlwaysOn.BoolValue)
+        {
+            ClearIndependentRespawnToken(character, token);
+            return Plugin_Stop;
+        }
+
         // A replacement body may still be entering the server. Retry once per
         // second without restarting the visible countdown.
         return Plugin_Continue;
@@ -837,6 +925,16 @@ public Action Timer_IndependentRespawn(Handle timer, DataPack pack)
         ClearIndependentRespawnToken(character, token);
         ResetRespawnState(client);
         g_bGlobalDeadFlag[client] = false;
+        return Plugin_Stop;
+    }
+
+    if (!IsRespawnEnabled(client))
+    {
+        ClearIndependentRespawnToken(character, token);
+        if (g_iRespawnTimerToken[client] == token)
+        {
+            CancelIneligibleRespawn(client);
+        }
         return Plugin_Stop;
     }
 
@@ -1096,6 +1194,12 @@ public Action Timer_GlobalRespawnWatchdog(Handle timer)
             continue;
         }
 
+        if (!IsRespawnEnabled(client))
+        {
+            g_bGlobalDeadFlag[client] = false;
+            continue;
+        }
+
         if (!g_bGlobalDeadFlag[client])
         {
             // First watchdog observation of this death. Mark it and require the
@@ -1170,6 +1274,12 @@ public Action Timer_Countdowns(Handle timer)
             continue;
         }
 
+        if (!IsRespawnEnabled(client))
+        {
+            CancelIneligibleRespawn(client);
+            continue;
+        }
+
         int remaining = RoundToCeil(g_fRespawnAt[client] - gameTime);
 
         if (remaining > 0)
@@ -1207,7 +1317,7 @@ public Action Timer_Countdowns(Handle timer)
 void RespawnSurvivor(int client, int target)
 {
     if (!g_bRespawnPending[client]
-        || !IsSurvivorClient(client)
+        || !IsRespawnEnabled(client)
         || IsPlayerAlive(client)
         || !IsAliveSurvivor(target))
     {
@@ -1266,6 +1376,11 @@ void RespawnSurvivor(int client, int target)
     {
         SetEntPropFloat(client, Prop_Send, "m_healthBufferTime", GetGameTime());
     }
+
+    // Match Vocalize's 10-second teleport protection. This prevents accidental
+    // human Survivor bullet/melee damage immediately after the respawn teleport.
+    g_fRespawnDamageImmunityUntil[client] =
+        GetGameTime() + RESPAWN_TELEPORT_DAMAGE_IMMUNITY;
 
     // Remove the exact death model captured when it was created. Retry for a
     // short period because some maps create/finalize the corpse a frame later.
@@ -1420,15 +1535,13 @@ void ShowCountdown(int client, int seconds)
         return;
     }
 
-    int language = GetRespawnLanguage(client);
-
     if (seconds == 1)
     {
-        PrintHintText(client, "%s", g_sHintCountdownOne[language]);
+        PrintHintText(client, "%T", "RESPAWN_HintCountdownOne", client);
     }
     else
     {
-        PrintHintText(client, g_sHintCountdown[language], seconds);
+        PrintHintText(client, "%T", "RESPAWN_HintCountdown", client, seconds);
     }
 
     EmitSoundToClient(
@@ -1448,29 +1561,6 @@ void ShowCountdown(int client, int seconds)
     );
 }
 
-int GetRespawnLanguage(int client)
-{
-    int language = GetClientLanguage(client);
-
-    char code[16];
-    char languageName[64];
-    GetLanguageInfo(language, code, sizeof(code), languageName, sizeof(languageName));
-
-    if (StrEqual(code, "es", false))
-    {
-        return LANG_SPANISH;
-    }
-
-    if (StrEqual(code, "pt", false)
-        || StrEqual(code, "bp", false)
-        || StrEqual(code, "pt-BR", false))
-    {
-        return LANG_PORTUGUESE_BR;
-    }
-
-    return LANG_ENGLISH;
-}
-
 bool IsSurvivorClient(int client)
 {
     return client >= 1
@@ -1482,6 +1572,45 @@ bool IsSurvivorClient(int client)
 bool IsAliveSurvivor(int client)
 {
     return IsSurvivorClient(client) && IsPlayerAlive(client);
+}
+
+bool IsHumanSurvivorBulletOrMeleeDamage(int attacker, int damageType)
+{
+    const int HUMAN_WEAPON_DAMAGE_FLAGS = DMG_BULLET
+        | RESPAWN_DAMAGE_BUCKSHOT_FLAG
+        | RESPAWN_DAMAGE_SLASH_FLAG
+        | RESPAWN_DAMAGE_CLUB_FLAG;
+
+    return (damageType & HUMAN_WEAPON_DAMAGE_FLAGS) != 0
+        && attacker > 0
+        && attacker <= MaxClients
+        && IsClientInGame(attacker)
+        && !IsFakeClient(attacker)
+        && GetClientTeam(attacker) == TEAM_SURVIVOR;
+}
+
+public Action OnRespawnTakeDamage(
+    int victim,
+    int &attacker,
+    int &inflictor,
+    float &damage,
+    int &damageType,
+    int &weapon,
+    float damageForce[3],
+    float damagePosition[3],
+    int damageCustom
+)
+{
+    if (damage > 0.0
+        && IsAliveSurvivor(victim)
+        && g_fRespawnDamageImmunityUntil[victim] > GetGameTime()
+        && IsHumanSurvivorBulletOrMeleeDamage(attacker, damageType))
+    {
+        damage = 0.0;
+        return Plugin_Handled;
+    }
+
+    return Plugin_Continue;
 }
 
 bool HasAnyLivingSurvivor(int ignoredClient = 0)
@@ -2270,6 +2399,10 @@ bool ApplyDisconnectedState(int slot, int bot)
     g_bHasDeathOrigin[bot] = g_bDisconnectedHasDeathOrigin[slot];
 
     ClearDisconnectedState(slot);
+    if (!IsRespawnEnabled(bot))
+    {
+        CancelIneligibleRespawn(bot);
+    }
     return true;
 }
 
@@ -2485,6 +2618,11 @@ void TransferClientState(int fromClient, int toClient)
 
     ResetClient(fromClient, true);
 
+    if (!IsRespawnEnabled(toClient))
+    {
+        CancelIneligibleRespawn(toClient);
+    }
+
     if (IsAliveSurvivor(toClient))
     {
         g_bGlobalDeadFlag[toClient] = false;
@@ -2559,6 +2697,7 @@ void ResetRespawnState(int client)
     g_fRespawnAt[client] = 0.0;
     g_iLastDisplayedSecond[client] = -1;
     g_iRespawnTimerToken[client] = 0;
+    g_fRespawnDamageImmunityUntil[client] = 0.0;
 }
 
 void ClearDeathWeapons(int client)
